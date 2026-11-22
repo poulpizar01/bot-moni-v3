@@ -43,6 +43,7 @@ import {
   MessageFlags,
   DiscordAPIError,
   RESTJSONErrorCodes,
+  PermissionFlagsBits,
   type Client,
   type Message,
   type GuildMember,
@@ -51,6 +52,7 @@ import {
   type UserSelectMenuInteraction,
   type StringSelectMenuInteraction,
   type ChatInputCommandInteraction,
+  type AutocompleteInteraction,
 } from 'discord.js';
 import * as db from '../db';
 import * as configStore from '../config-store';
@@ -1380,6 +1382,107 @@ export async function handleSuppCommand(interaction: ChatInputCommandInteraction
   await interaction.reply({ content: `✅ La saisie #${txId} a été supprimée par <@${interaction.user.id}>.` });
 }
 
+// ─── COMMANDE /corriger-quota ─────────────────────────────────────────────────
+
+/**
+ * Préfixe encodé dans la valeur de l'option `activite` de `/corriger-quota`,
+ * pour distinguer une clé d'activité (`act:<clé>`) d'un nom d'item de vente
+ * (`item:<nom>`) sans risque de collision entre les deux espaces de noms.
+ */
+const CORRECTION_ACT_PREFIX = 'act:';
+const CORRECTION_ITEM_PREFIX = 'item:';
+
+/** Liste combinée (activités du registre fixe + items de vente) proposée par l'autocomplete de `/corriger-quota`, filtrée par le texte tapé. */
+function correctionTargets(guildId: string, focused: string): Array<{ name: string; value: string }> {
+  const c = configStore.get(guildId);
+  const lower = focused.toLowerCase();
+  const activites = Object.entries(c.ACTIVITY_TYPES)
+    .filter(([key, cfg]) => key.toLowerCase().includes(lower) || cfg.label.toLowerCase().includes(lower))
+    .map(([key, cfg]) => ({ name: `🎯 ${cfg.label}`, value: `${CORRECTION_ACT_PREFIX}${key}` }));
+  const items = c.VENTE_ITEMS
+    .filter(item => item.toLowerCase().includes(lower))
+    .map(item => ({ name: `💊 Vente : ${item}`, value: `${CORRECTION_ITEM_PREFIX}${item}` }));
+  return [...activites, ...items].slice(0, 25);
+}
+
+/** Autocomplete de l'option `activite` de `/corriger-quota`. */
+export async function handleAutocomplete(interaction: AutocompleteInteraction): Promise<void> {
+  const focused = interaction.options.getFocused();
+  await interaction.respond(correctionTargets(interaction.guildId!, focused)).catch(() => null);
+}
+
+/** Résout la valeur encodée de l'option `activite` en `{ action, type, label }`, ou `null` si elle ne correspond plus à rien de suivi. */
+function resolveCorrectionTarget(guildId: string, value: string): { action: string; type: string | null; label: string } | null {
+  const c = configStore.get(guildId);
+  if (value.startsWith(CORRECTION_ACT_PREFIX)) {
+    const key = value.slice(CORRECTION_ACT_PREFIX.length);
+    const cfg = c.ACTIVITY_TYPES[key];
+    return cfg ? { action: key, type: null, label: cfg.label } : null;
+  }
+  if (value.startsWith(CORRECTION_ITEM_PREFIX)) {
+    const item = value.slice(CORRECTION_ITEM_PREFIX.length);
+    return c.VENTE_ITEMS.includes(item) ? { action: 'vente', type: item, label: `Vente : ${item}` } : null;
+  }
+  return null;
+}
+
+/**
+ * `/corriger-quota` (admin natif Discord uniquement — pas `ADMIN_ROLE_ID`,
+ * comme `/config`) : ajoute ou retire une quantité au quota d'un joueur pour
+ * la semaine en cours, sur une activité/un labo ou un item de vente précis.
+ * Passe par `db.correctQuota`, jamais par `db.recordActivity` : aucun slot de
+ * braquage, aucun cooldown, aucune alerte ne doit se déclencher pour une
+ * correction — voir la docstring de `db.correctQuota`.
+ */
+export async function handleCorrigerQuotaCommand(interaction: ChatInputCommandInteraction): Promise<void> {
+  const guildId = interaction.guildId!;
+  if (!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+    await interaction.reply({ content: '❌ Commande réservée aux administrateurs (permission Discord native).', flags: MessageFlags.Ephemeral });
+    return;
+  }
+
+  const target = interaction.options.getUser('personne', true);
+  const rawActivite = interaction.options.getString('activite', true);
+  const sens = interaction.options.getString('sens', true);
+  const quantite = interaction.options.getInteger('quantite', true);
+  const raison = interaction.options.getString('raison');
+
+  if (quantite > MAX_QUANTITE_DECLARATION) {
+    await interaction.reply({ content: `❌ Quantité trop élevée : **${MAX_QUANTITE_DECLARATION.toLocaleString('fr-FR')}** au plus.`, flags: MessageFlags.Ephemeral });
+    return;
+  }
+  const resolved = resolveCorrectionTarget(guildId, rawActivite);
+  if (!resolved) {
+    await interaction.reply({ content: "❌ Cette activité/cet item n'est plus suivi — choisissez une valeur proposée par l'autocomplete.", flags: MessageFlags.Ephemeral });
+    return;
+  }
+
+  const delta = sens === 'retirer' ? -quantite : quantite;
+  const { txId, newCount } = await db.correctQuota(guildId, {
+    userId: target.id, username: target.tag, action: resolved.action, type: resolved.type, quantite: delta,
+  });
+
+  const embed = new EmbedBuilder()
+    .setTitle(`🛠️ Correction de quota — Transaction #${txId}`)
+    .setColor(delta >= 0 ? 0x57F287 : 0xED4245)
+    .addFields(
+      { name: 'Corrigée par', value: `<@${interaction.user.id}> (${interaction.user.tag})`, inline: true },
+      { name: 'Utilisateur', value: `<@${target.id}>`, inline: true },
+      { name: 'Activité', value: resolved.label, inline: true },
+      { name: 'Correction', value: `${delta >= 0 ? '➕' : '➖'} ${Math.abs(delta)}`, inline: true },
+      { name: 'Nouveau total (semaine en cours)', value: String(newCount), inline: true },
+      ...(raison ? [{ name: 'Raison', value: raison, inline: false }] : []),
+    )
+    .setTimestamp();
+
+  await logActivite(interaction.client, guildId, embed);
+  await updatePermanentMessage(interaction.client, guildId);
+
+  await interaction.reply({
+    content: `✅ Quota de <@${target.id}> corrigé sur **${resolved.label}** (${delta >= 0 ? '+' : ''}${delta}). Nouveau total cette semaine : **${newCount}**.`,
+  });
+}
+
 // ─── RESET HEBDOMADAIRE ───────────────────────────────────────────────────────
 
 const LAST_RESET_KEY = 'last_weekly_reset';
@@ -1758,7 +1861,7 @@ export async function handleListQuotaCommand(interaction: ChatInputCommandIntera
 
 // ─── SLASH COMMANDS ───────────────────────────────────────────────────────────
 
-/** Déclare les commandes `/supp` et `/quotas`. */
+/** Déclare les commandes `/supp`, `/quotas` et `/corriger-quota`. */
 export function getCommands() {
   return [
     {
@@ -1771,6 +1874,18 @@ export function getCommands() {
       data: new SlashCommandBuilder()
         .setName('quotas')
         .setDescription('Liste les quotas de tous les membres suivis (admin)'),
+    },
+    {
+      data: new SlashCommandBuilder()
+        .setName('corriger-quota')
+        .setDescription('Ajouter/retirer un quota semaine en cours (admin natif)')
+        .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+        .addUserOption(opt => opt.setName('personne').setDescription('Membre dont le quota est corrigé').setRequired(true))
+        .addStringOption(opt => opt.setName('activite').setDescription('Action, labo, récolte ou item de vente').setRequired(true).setAutocomplete(true))
+        .addStringOption(opt => opt.setName('sens').setDescription('Ajouter ou retirer').setRequired(true)
+          .addChoices({ name: 'Ajouter', value: 'ajouter' }, { name: 'Retirer', value: 'retirer' }))
+        .addIntegerOption(opt => opt.setName('quantite').setDescription('Quantité à ajouter/retirer').setRequired(true).setMinValue(1))
+        .addStringOption(opt => opt.setName('raison').setDescription('Raison (affichée dans le log, non stockée)').setRequired(false)),
     },
   ];
 }

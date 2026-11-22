@@ -799,6 +799,48 @@ export async function suppTransaction(
   });
 }
 
+interface CorrectQuotaInput {
+  userId: string;
+  username: string;
+  action: string;
+  type?: string | null;
+  /** Signé : positif = ajout, négatif = retrait. */
+  quantite: number;
+}
+
+/**
+ * Corrige manuellement le quota d'un joueur (`/corriger-quota`, admin) : une
+ * ligne `Transaction` horodatée à maintenant (donc toujours dans la semaine en
+ * cours) + `Stat` ajusté d'autant, jamais sous 0. Volontairement SANS passer
+ * par {@link recordActivity} : aucun slot de braquage, aucun cooldown, aucune
+ * alerte — une correction ne doit pas reproduire les effets de bord d'une
+ * vraie déclaration. Ne touche jamais `CoffreStock` : le stock réel des
+ * coffres est indépendant du quota/de la paie.
+ */
+export async function correctQuota(guildId: string, data: CorrectQuotaInput): Promise<{ txId: number; newCount: number }> {
+  return prisma.$transaction(async tx => {
+    await lockStatsShared(tx, guildId);
+    const now = new Date();
+    const row = await tx.transaction.create({
+      data: {
+        guildId, userId: data.userId, username: data.username, action: data.action,
+        quantite: data.quantite, type: data.type ?? null, partenaires: '[]', timestamp: now,
+      },
+    });
+    await tx.stat.upsert({
+      where: { guildId_userId_action: { guildId, userId: data.userId, action: data.action } },
+      create: { guildId, userId: data.userId, action: data.action, count: Math.max(data.quantite, 0) },
+      update: { count: { increment: data.quantite } },
+    });
+    await tx.$executeRaw`
+      UPDATE stats SET count = GREATEST(count, 0)
+      WHERE guild_id = ${guildId} AND user_id = ${data.userId} AND action = ${data.action}
+    `;
+    const stat = await tx.stat.findUnique({ where: { guildId_userId_action: { guildId, userId: data.userId, action: data.action } } });
+    return { txId: row.id, newCount: stat?.count ?? 0 };
+  });
+}
+
 /** Transactions non supprimées d'une guilde depuis `since`, de la plus récente à la plus ancienne. */
 export async function getAllTransactions(guildId: string, since = 0) {
   const rows = await prisma.transaction.findMany({

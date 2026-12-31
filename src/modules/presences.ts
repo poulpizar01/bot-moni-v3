@@ -152,6 +152,21 @@ async function lireEtat(client: Client, guildId: string, p: db.PresenceRow): Pro
   return etat;
 }
 
+/** Présence ouverte la plus proche, réponses et muets compris — `null` si aucune n'est lancée. */
+export async function prochainePresence(client: Client, guildId: string) {
+  const [p] = await db.getPresencesOuvertes(guildId);
+  if (!p) return null;
+  const e = await lireEtat(client, guildId, p);
+  const de = (statut: StatutRetenu, ids: string[]) => ids.map(userId => ({ userId, statut, arrivee: null as number | null }));
+  return {
+    id: p.id, date: p.date, informations: p.informations,
+    reponses: [
+      ...de('present', e.presents), ...e.retards.map(r => ({ userId: r.userId, statut: 'retard' as StatutRetenu, arrivee: r.arrivee })),
+      ...de('absent', e.absents), ...de('declare', e.declares), ...de('faux_bond', e.fauxBonds), ...de('muet', e.muets),
+    ],
+  };
+}
+
 const titreDe = (p: db.PresenceRow): string => `📅 Présence — ${formatDate(p.date)}`;
 const lienDe = (guildId: string, p: db.PresenceRow): string => `https://discord.com/channels/${guildId}/${p.channelId}/${p.messageId}`;
 
@@ -166,7 +181,7 @@ function boutonsReponse(guildId: string, id: number): ActionRowBuilder<ButtonBui
 async function construireMessage(client: Client, guildId: string, p: db.PresenceRow) {
   const e = await lireEtat(client, guildId, p);
   const m = (id: string) => `<@${id}>`;
-  const absents = [...e.absents.map(m), ...e.declares.map(id => `${m(id)} (déclaré)`), ...e.fauxBonds.map(id => `${m(id)} (annoncé, pas venu)`)];
+  const absents = [...e.absents.map(m), ...e.declares.map(id => `${m(id)} (déclaré)`), ...e.fauxBonds.map(id => `${m(id)} (dit présent, pas venu)`)];
   const embed = new EmbedBuilder()
     .setTitle(p.annulee ? `🚫 Présence annulée — ${formatDate(p.date)}` : titreDe(p))
     .setColor(p.annulee || p.close ? COULEUR_CLOSE : COULEUR)
@@ -625,11 +640,11 @@ async function vuePointage(client: Client, guildId: string, p: db.PresenceRow) {
       .setDescription('Sans correction, chacun compte comme il a répondu : signale seulement les différences. Chaque choix est enregistré tout de suite ; l\'autre menu permet de revenir en arrière.')
       .addFields(
         { name: `Venus (${venus.length})`, value: lister(venus.map(m), ', ') },
-        { name: `Annoncés, mais pas venus (${e.fauxBonds.length})`, value: lister(e.fauxBonds.map(m), ', ') },
+        { name: `Dit présent, pas venu (${e.fauxBonds.length})`, value: lister(e.fauxBonds.map(m), ', ') },
       )],
     components: [
       menu('pres_select_venu', 'Est venu sans l\'avoir annoncé'),
-      menu('pres_select_pasvenu', 'N\'est pas venu alors qu\'il l\'avait annoncé'),
+      menu('pres_select_pasvenu', 'N\'est pas venu alors qu\'il s\'était dit présent'),
       new ActionRowBuilder<ButtonBuilder>().addComponents(
         new ButtonBuilder().setCustomId(`pres_pointok:${p.id}`).setLabel('Tout est juste').setStyle(ButtonStyle.Success),
         new ButtonBuilder().setCustomId(`pres_pointraz:${p.id}`).setLabel('Effacer le pointage').setStyle(ButtonStyle.Secondary),

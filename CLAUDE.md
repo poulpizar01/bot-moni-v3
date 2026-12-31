@@ -102,6 +102,7 @@ Remplacent le bot tiers « Présence BOT ». Salons `presences` et `absences`, t
 - **Récapitulatif hebdomadaire** : étape `presences` de `quotas.publishWeek` (dimanche 19h, salon `bilan`), puis le même message est réécrit (`suivi-presences.majRecap`) à la clôture d'une présence du dimanche soir ou quand une absence déclarée après coup change le résultat. Il doit tenir en UN message : deux embeds au plus, sous 6000 caractères au total.
 - **Pointage** (`presence_reponses.venu`) : ne garde que l'ÉCART avec la réponse — `true` venu sans l'avoir annoncé, `false` annoncé mais pas venu, nul la réponse fait foi. La réponse d'origine n'est jamais réécrite. Possible seulement sur une présence close, par un responsable.
 - **Depuis le planning** : `pres_planning` est routé vers `presences.ts` (rôle `presences` accepté, alors que le reste du panneau planning est réservé aux admins). La semaine du planning s'ouvre le dimanche 19h : le lundi d'un objectif est le lendemain de `weekStart`.
+- **Site famillemoni.com** : `/api/presences` porte aussi `evolution` (8 semaines en une seule lecture, le quota de l'API étant partagé par tout le site) ; `/api/presences/avenir` (admin) donne la prochaine présence et les absents du moment, sans jamais exposer le motif d'une absence.
 - **Une seule règle de statut** : `presences.statutRetenu`, partagée par le message de la présence, le suivi et l'API.
 
 ## Scripts d'investigation & de correction ponctuelle

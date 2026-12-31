@@ -149,7 +149,7 @@ export function startApiServer(client: Client): void {
   api.use('/garages', garagesRouter);
   api.use('/records', recordsRouter);
   api.use('/planning', planningRouter);
-  api.use('/presences', presencesRouter);
+  api.use('/presences', presencesRouter(client));
   api.use('/roles', rolesRouter(client));
   app.use('/api', api);
 

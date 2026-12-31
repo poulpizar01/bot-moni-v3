@@ -15,6 +15,9 @@
  *   de `/config presence rappels`. Si plusieurs rappels sont dus (bot arrêté),
  *   un seul part. Un membre qui bloque les messages privés est mentionné dans
  *   le salon à la place.
+ * - **Pointage** : une fois la présence close, un responsable signale les seuls
+ *   écarts entre ce qui était annoncé et qui est venu. Sans pointage, les
+ *   réponses font foi.
  * - **Message supprimé à la main** : la présence est annulée, au lieu d'être
  *   repostée ou de continuer à relancer dans le vide.
  *
@@ -24,9 +27,9 @@
  */
 import {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, DiscordAPIError, EmbedBuilder, LabelBuilder, MessageFlags, ModalBuilder,
-  RESTJSONErrorCodes, SlashCommandBuilder, StringSelectMenuBuilder, TextInputBuilder, TextInputStyle,
+  RESTJSONErrorCodes, SlashCommandBuilder, StringSelectMenuBuilder, TextInputBuilder, TextInputStyle, UserSelectMenuBuilder,
   type ButtonInteraction, type ChatInputCommandInteraction, type Client, type GuildMember, type InteractionReplyOptions,
-  type MessageCreateOptions, type ModalSubmitInteraction, type SendableChannels, type StringSelectMenuInteraction,
+  type MessageCreateOptions, type ModalSubmitInteraction, type SendableChannels, type StringSelectMenuInteraction, type UserSelectMenuInteraction,
 } from 'discord.js';
 import * as db from '../db';
 import * as configStore from '../config-store';
@@ -34,6 +37,7 @@ import { estMembre, peutGererPresences } from '../permissions';
 import { fetchMessageOrNull, findRecentByTitle, upsertPanel } from '../permanent-message';
 import { SerialRunner } from '../serial';
 import { instantParis, jourParis, lireHeure } from '../absence-parser';
+import { getSemaineAffichee } from './planning';
 import { majRecap } from './suivi-presences';
 
 const PANEL_TITLE = '📅 Présences';
@@ -110,34 +114,38 @@ export async function membresAttendus(client: Client, guildId: string): Promise<
   return new Map(guild.members.cache.filter(m => !m.user.bot && m.roles.cache.has(roleId)));
 }
 
-export type StatutRetenu = 'present' | 'retard' | 'absent' | 'declare' | 'muet';
+export type StatutRetenu = 'present' | 'retard' | 'absent' | 'declare' | 'faux_bond' | 'muet';
 
-/** Ce qui compte pour une personne : venir l'emporte sur l'absence déclarée, qui l'emporte sur « Absent » et sur l'absence de réponse. */
-export function statutRetenu(statut: db.StatutReponse | undefined, absenceDeclaree: boolean): StatutRetenu {
-  if (statut === 'present' || statut === 'retard') return statut;
+/** Ce qui compte pour une personne : le pointage d'abord, puis venir l'emporte sur l'absence déclarée, qui l'emporte sur tout le reste. `faux_bond` : annoncé, mais pas venu. */
+export function statutRetenu(r: Pick<db.PresenceReponseRow, 'statut' | 'venu'> | undefined, absenceDeclaree: boolean): StatutRetenu {
+  const annonce = r?.statut === 'present' || r?.statut === 'retard';
+  if (annonce && r.venu !== false) return r.statut as 'present' | 'retard';
+  if (r?.venu) return 'present';
   if (absenceDeclaree) return 'declare';
-  return statut === 'absent' ? 'absent' : 'muet';
+  if (annonce) return 'faux_bond';
+  return r?.statut === 'absent' ? 'absent' : 'muet';
 }
 
 interface Etat {
   presents: string[]; retards: Array<{ userId: string; arrivee: number | null }>;
-  absents: string[]; declares: string[]; muets: string[];
+  absents: string[]; declares: string[]; fauxBonds: string[]; muets: string[];
 }
 
 /** Réponses, absences déclarées et membres attendus réunis. Close : les attendus sont ceux inscrits à la clôture. */
 async function lireEtat(client: Client, guildId: string, p: db.PresenceRow): Promise<Etat> {
   const [reponses, absentsDeclares] = await Promise.all([db.getPresenceReponses(guildId, p.id), db.getAbsentsA(guildId, p.date)]);
   const attendus = p.close || p.annulee ? reponses.map(r => r.userId) : [...(await membresAttendus(client, guildId)).keys()];
-  const etat: Etat = { presents: [], retards: [], absents: [], declares: [], muets: [] };
+  const etat: Etat = { presents: [], retards: [], absents: [], declares: [], fauxBonds: [], muets: [] };
   const parPersonne = new Map(reponses.map(r => [r.userId, r]));
   // Répondants d'abord : l'ordre d'affichage est celui des réponses.
   for (const userId of new Set([...parPersonne.keys(), ...attendus])) {
     const r = parPersonne.get(userId);
-    switch (statutRetenu(r?.statut, absentsDeclares.has(userId))) {
+    switch (statutRetenu(r, absentsDeclares.has(userId))) {
       case 'present': etat.presents.push(userId); break;
       case 'retard': etat.retards.push({ userId, arrivee: r!.arrivee }); break;
       case 'absent': etat.absents.push(userId); break;
       case 'declare': etat.declares.push(userId); break;
+      case 'faux_bond': etat.fauxBonds.push(userId); break;
       case 'muet': etat.muets.push(userId);
     }
   }
@@ -158,7 +166,7 @@ function boutonsReponse(guildId: string, id: number): ActionRowBuilder<ButtonBui
 async function construireMessage(client: Client, guildId: string, p: db.PresenceRow) {
   const e = await lireEtat(client, guildId, p);
   const m = (id: string) => `<@${id}>`;
-  const absents = [...e.absents.map(m), ...e.declares.map(id => `${m(id)} (déclaré)`)];
+  const absents = [...e.absents.map(m), ...e.declares.map(id => `${m(id)} (déclaré)`), ...e.fauxBonds.map(id => `${m(id)} (annoncé, pas venu)`)];
   const embed = new EmbedBuilder()
     .setTitle(p.annulee ? `🚫 Présence annulée — ${formatDate(p.date)}` : titreDe(p))
     .setColor(p.annulee || p.close ? COULEUR_CLOSE : COULEUR)
@@ -175,11 +183,15 @@ async function construireMessage(client: Client, guildId: string, p: db.Presence
   const auteur = client.guilds.cache.get(guildId)?.members.cache.get(p.auteurId)?.displayName;
   const pied = [
     p.close ? 'Présence terminée' : p.annulee ? null : rappels.length ? `Rappels en message privé : ${rappels.map(formatDelai).join(', ')} avant` : null,
+    p.close && p.pointeePar ? 'Pointage fait' : null,
     p.recurrenceId ? 'Présence récurrente' : auteur ? `Lancée par ${auteur}` : null,
   ].filter(Boolean).join(' · ');
   if (pied) embed.setFooter({ text: pied });
 
-  const components = p.close || p.annulee ? [] : [
+  const components = p.annulee ? [] : p.close ? [
+    new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder().setCustomId(`pres_pointer:${p.id}`).setLabel('Pointer qui est venu').setStyle(ButtonStyle.Secondary)),
+  ] : [
     boutonsReponse(guildId, p.id),
     new ActionRowBuilder<ButtonBuilder>().addComponents(
       new ButtonBuilder().setCustomId(`pres_ping:${p.id}`).setLabel('Mentionner les sans réponse').setEmoji('🔔').setStyle(ButtonStyle.Secondary),
@@ -262,7 +274,7 @@ export async function presencesCorrigees(guildId: string, userId: string, debut:
   for (const p of await db.getPresencesEntre(guildId, debut, fin)) {
     if (!p.close) continue;
     const r = (await db.getPresenceReponses(guildId, p.id)).find(x => x.userId === userId);
-    if (r && (r.statut === 'absent' || r.statut === 'sans_reponse')) n++;
+    if (r && ['absent', 'muet', 'faux_bond'].includes(statutRetenu(r, false))) n++;
   }
   return n;
 }
@@ -326,9 +338,11 @@ const champTexte = (id: string, style: TextInputStyle, max: number, valeur?: str
 const champInformations = (valeur?: string): LabelBuilder => new LabelBuilder().setLabel('Informations')
   .setTextInputComponent(champTexte('informations', TextInputStyle.Paragraph, INFORMATIONS_MAX, valeur));
 
-function modalPresence(customId: string, titre: string, p?: db.PresenceRow): ModalBuilder {
+interface ValeursPresence { jour: number; heure?: string; informations: string }
+
+function modalPresence(customId: string, titre: string, valeurs?: ValeursPresence): ModalBuilder {
   const aujourdhui = jourParis(Date.now());
-  const choisi = p ? jourParis(p.date) : aujourdhui;
+  const choisi = valeurs?.jour ?? aujourdhui;
   const options = Array.from({ length: JOURS_PROPOSES }, (_, i) => {
     const jour = aujourdhui + i;
     const label = formatJour(jour);
@@ -337,8 +351,8 @@ function modalPresence(customId: string, titre: string, p?: db.PresenceRow): Mod
   return new ModalBuilder().setCustomId(customId).setTitle(titre).addLabelComponents(
     new LabelBuilder().setLabel('Jour').setStringSelectMenuComponent(new StringSelectMenuBuilder().setCustomId('jour').setRequired(true).addOptions(options)),
     new LabelBuilder().setLabel('Heure').setDescription('Exemples : 21:00, 21h, 21h30')
-      .setTextInputComponent(champTexte('heure', TextInputStyle.Short, 8, p && formatHeure(p.date))),
-    champInformations(p?.informations),
+      .setTextInputComponent(champTexte('heure', TextInputStyle.Short, 8, valeurs?.heure)),
+    champInformations(valeurs?.informations),
   );
 }
 
@@ -378,7 +392,7 @@ function lireInformations(interaction: ModalSubmitInteraction): string {
 
 // ─── INTERACTIONS ─────────────────────────────────────────────────────────────
 
-type Interaction = ButtonInteraction | ModalSubmitInteraction | StringSelectMenuInteraction | ChatInputCommandInteraction;
+type Interaction = ButtonInteraction | ModalSubmitInteraction | StringSelectMenuInteraction | UserSelectMenuInteraction | ChatInputCommandInteraction;
 const ephemere = (content: string): InteractionReplyOptions => ({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
 
 /** Exécute une action de responsable ; un {@link Refus} est montré tel quel, toute autre erreur remonte au routeur. */
@@ -494,8 +508,30 @@ export async function handleButton(interaction: ButtonInteraction): Promise<void
         )] });
         return;
       }
-      case 'pres_modif':
-        await interaction.showModal(modalPresence(`modal_pres_modif:${id}`, 'Modifier la présence', await presenceOuverte(guildId, id)));
+      case 'pres_modif': {
+        const p = await presenceOuverte(guildId, id);
+        await interaction.showModal(modalPresence(`modal_pres_modif:${id}`, 'Modifier la présence', { jour: jourParis(p.date), heure: formatHeure(p.date), informations: p.informations }));
+        return;
+      }
+      case 'pres_planning': {
+        const objectifs = await objectifsAVenir(guildId);
+        if (!objectifs.length) throw new Refus('La semaine affichée n\'a aucun objectif à venir placé sur un jour précis.');
+        await interaction.reply({ ...ephemere('Pour quel objectif ?'), components: [new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
+          new StringSelectMenuBuilder().setCustomId('pres_select_planning').setPlaceholder('Objectif du planning').addOptions(objectifs.slice(0, 25).map(({ o, jour }) => (
+            { label: `${formatJour(jour)}${o.horaire ? ` [${o.horaire}]` : ''} — ${o.titre}`.slice(0, 100), value: String(o.id) }))))] });
+        return;
+      }
+      case 'pres_pointer':
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        await interaction.editReply(await vuePointage(client, guildId, await presenceClose(guildId, id)));
+        return;
+      case 'pres_pointok': case 'pres_pointraz':
+        await interaction.deferUpdate();
+        await presenceClose(guildId, id);
+        if (action === 'pres_pointraz') await db.effacerPointage(guildId, id);
+        else await db.pointerPresence(guildId, id, [], true, interaction.user.id);
+        await interaction.editReply(action === 'pres_pointok' ? { content: '✅ Pointage enregistré.', embeds: [], components: [] } : await vuePointage(client, guildId, await presenceClose(guildId, id)));
+        await apresPointage(client, guildId, id);
         return;
       case 'pres_annuler': {
         const p = await presenceOuverte(guildId, id);
@@ -550,8 +586,93 @@ async function vueRecurrences(guildId: string, choisie?: number) {
   return { content: `**Présences récurrentes**\n${lignes.join('\n') || 'Aucune pour le moment.'}\n-# Une modification ne touche pas les présences déjà publiées.`, components };
 }
 
+// ─── DEPUIS LE PLANNING ───────────────────────────────────────────────────────
+
+/** Objectifs de la semaine affichée par le planning, placés sur un jour que le formulaire peut proposer. */
+async function objectifsAVenir(guildId: string): Promise<Array<{ o: db.PlanningRow; jour: number }>> {
+  const aujourdhui = jourParis(Date.now());
+  return (await db.getPlanningsForWeek(guildId, await getSemaineAffichee(guildId)))
+    .flatMap(o => (o.jour == null ? [] : [{ o, jour: jourObjectif(o) }]))
+    .filter(({ jour }) => jour >= aujourdhui && jour < aujourdhui + JOURS_PROPOSES);
+}
+
+/** La semaine du planning s'ouvre le dimanche à 19h : son lundi est le lendemain. */
+const jourObjectif = (o: db.PlanningRow): number => jourParis(o.weekStart) + 1 + o.jour!;
+
+/** L'horaire d'un objectif est libre (« 21h-23h », « vers 21h30 ») : sa première heure, ou rien si elle n'est pas claire. */
+function heureObjectif(horaire: string | null): string | undefined {
+  const brut = /\d{1,2}\s*[h:]\s*(?:\d{2})?/i.exec(horaire ?? '')?.[0].trim();
+  const min = brut ? lireHeure(brut) : null;
+  return min != null && min < 1440 ? formatMinutes(min) : undefined;
+}
+
+// ─── POINTAGE ─────────────────────────────────────────────────────────────────
+
+async function presenceClose(guildId: string, id: number): Promise<db.PresenceRow> {
+  const p = await db.getPresence(guildId, id);
+  if (!p?.close) throw new Refus('Le pointage se fait une fois la présence terminée.');
+  return p;
+}
+
+async function vuePointage(client: Client, guildId: string, p: db.PresenceRow) {
+  const e = await lireEtat(client, guildId, p);
+  const venus = [...e.presents, ...e.retards.map(r => r.userId)];
+  const m = (id: string) => `<@${id}>`;
+  const menu = (id: string, placeholder: string) => new ActionRowBuilder<UserSelectMenuBuilder>().addComponents(
+    new UserSelectMenuBuilder().setCustomId(`${id}:${p.id}`).setPlaceholder(placeholder).setMinValues(1).setMaxValues(25));
+  return {
+    embeds: [new EmbedBuilder().setTitle(`Pointage — ${formatDate(p.date)}`).setColor(COULEUR)
+      .setDescription('Sans correction, chacun compte comme il a répondu : signale seulement les différences. Chaque choix est enregistré tout de suite ; l\'autre menu permet de revenir en arrière.')
+      .addFields(
+        { name: `Venus (${venus.length})`, value: lister(venus.map(m), ', ') },
+        { name: `Annoncés, mais pas venus (${e.fauxBonds.length})`, value: lister(e.fauxBonds.map(m), ', ') },
+      )],
+    components: [
+      menu('pres_select_venu', 'Est venu sans l\'avoir annoncé'),
+      menu('pres_select_pasvenu', 'N\'est pas venu alors qu\'il l\'avait annoncé'),
+      new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder().setCustomId(`pres_pointok:${p.id}`).setLabel('Tout est juste').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId(`pres_pointraz:${p.id}`).setLabel('Effacer le pointage').setStyle(ButtonStyle.Secondary),
+      ),
+    ],
+  };
+}
+
+async function apresPointage(client: Client, guildId: string, id: number): Promise<void> {
+  const p = await db.getPresence(guildId, id);
+  if (!p) return;
+  await rafraichir(client, guildId, id);
+  await majRecap(client, guildId, p.date, false);
+}
+
+export async function handleUserSelect(interaction: UserSelectMenuInteraction): Promise<void> {
+  await enResponsable(interaction, async guildId => {
+    const [action, idBrut] = interaction.customId.split(':');
+    const id = Number(idBrut);
+    const { client } = interaction;
+    await interaction.deferUpdate();
+    const p = await presenceClose(guildId, id);
+    // Quelqu'un qui a répondu puis quitté le groupe reste pointable ; un inconnu, un bot ou un invité, non.
+    const connus = new Set([...(await membresAttendus(client, guildId)).keys(), ...(await db.getPresenceReponses(guildId, id)).map(r => r.userId)]);
+    const choisis = interaction.values.filter(u => connus.has(u));
+    if (choisis.length) await db.pointerPresence(guildId, id, choisis, action === 'pres_select_venu', interaction.user.id);
+    const ignores = interaction.values.length - choisis.length;
+    await interaction.editReply({ content: ignores ? `⚠️ ${ignores} personne(s) ignorée(s) : pas membre du groupe.` : '', ...await vuePointage(client, guildId, p) });
+    if (choisis.length) await apresPointage(client, guildId, id);
+  });
+}
+
 export async function handleStringSelect(interaction: StringSelectMenuInteraction): Promise<void> {
   await enResponsable(interaction, async guildId => {
+    if (interaction.customId === 'pres_select_planning') {
+      const choix = (await objectifsAVenir(guildId)).find(({ o }) => o.id === Number(interaction.values[0]));
+      if (!choix) throw new Refus('Cet objectif n\'existe plus ou est passé.');
+      const { o, jour } = choix;
+      await interaction.showModal(modalPresence('modal_pres_nouvelle', 'Nouvelle présence', {
+        jour, heure: heureObjectif(o.horaire), informations: o.description ? `${o.titre}\n${o.description}` : o.titre,
+      }));
+      return;
+    }
     await interaction.update(await vueRecurrences(guildId, Number(interaction.values[0])));
   });
 }

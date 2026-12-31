@@ -27,9 +27,9 @@ import { formatHeure, formatJour, membresAttendus, statutRetenu, type StatutRete
 const COULEUR = 0xc2405e;
 const SEMAINES_FICHE = 4;
 const DERNIERES = 6;
-const ICONES: Record<StatutRetenu, string> = { present: '✅', retard: '⏳', absent: '❌', declare: '🚫', muet: '❔' };
-const LIBELLES: Record<StatutRetenu, string> = { present: 'présent', retard: 'en retard', absent: 'absent', declare: 'absence déclarée', muet: 'sans réponse' };
-const LEGENDE = '-# ✅ présent · ⏳ en retard · ❌ absent · 🚫 absence déclarée · ❔ sans réponse · ▫️ pas encore membre\n-# Le compte ignore les absences déclarées.';
+const ICONES: Record<StatutRetenu, string> = { present: '✅', retard: '⏳', absent: '❌', declare: '🚫', faux_bond: '👻', muet: '❔' };
+const LIBELLES: Record<StatutRetenu, string> = { present: 'présent', retard: 'en retard', absent: 'absent', declare: 'absence déclarée', faux_bond: 'annoncé, pas venu', muet: 'sans réponse' };
+const LEGENDE = '-# ✅ présent · ⏳ en retard · ❌ absent · 🚫 absence déclarée · 👻 annoncé, pas venu · ❔ sans réponse · ▫️ pas encore membre\n-# Le compte ignore les absences déclarées.';
 
 // ─── CALCUL ───────────────────────────────────────────────────────────────────
 
@@ -64,16 +64,16 @@ export async function lireSuivi(guildId: string, lundi: number, semaines = 1, us
   const arrivees = new Map<string, number>();
   for (const r of reponses) {
     const date = dates.get(r.presenceId)!;
-    const statut = statutRetenu(r.statut, absences.some(a => a.userId === r.userId && a.debut <= date && a.fin > date));
+    const statut = statutRetenu(r, absences.some(a => a.userId === r.userId && a.debut <= date && a.fin > date));
     let m = membres.get(r.userId);
-    if (!m) membres.set(r.userId, m = { userId: r.userId, statuts: {}, compte: { present: 0, retard: 0, absent: 0, declare: 0, muet: 0 }, venues: 0, attendues: 0, taux: null });
+    if (!m) membres.set(r.userId, m = { userId: r.userId, statuts: {}, compte: { present: 0, retard: 0, absent: 0, declare: 0, faux_bond: 0, muet: 0 }, venues: 0, attendues: 0, taux: null });
     m.statuts[r.presenceId] = statut;
     m.compte[statut]++;
     if (statut === 'retard' && r.arrivee) arrivees.set(`${r.presenceId}:${r.userId}`, r.arrivee);
   }
   for (const m of membres.values()) {
     m.venues = m.compte.present + m.compte.retard;
-    m.attendues = m.venues + m.compte.absent + m.compte.muet;
+    m.attendues = m.venues + m.compte.absent + m.compte.faux_bond + m.compte.muet;
     m.taux = m.attendues ? Math.round((100 * m.venues) / m.attendues) : null;
   }
   // Une personne qui n'a que des absences déclarées n'a pas de taux : classée après les autres.
@@ -114,12 +114,12 @@ async function embeds4Semaines(client: Client, guildId: string, lundi: number): 
   const actuels = await membresAttendus(client, guildId);
   const lignes = membres.filter(m => actuels.has(m.userId)).map(m => {
     const n = Math.round((m.taux ?? 0) / 10);
-    return `\`${'█'.repeat(n)}${'░'.repeat(10 - n)} ${m.taux == null ? '  — ' : `${String(m.taux).padStart(3)}%`}\` **${nomDe(client, guildId, m.userId)}** · ❌ ${m.compte.absent} · 🚫 ${m.compte.declare} · ❔ ${m.compte.muet}`;
+    return `\`${'█'.repeat(n)}${'░'.repeat(10 - n)} ${m.taux == null ? '  — ' : `${String(m.taux).padStart(3)}%`}\` **${nomDe(client, guildId, m.userId)}** · ❌ ${m.compte.absent} · 🚫 ${m.compte.declare}${m.compte.faux_bond ? ` · 👻 ${m.compte.faux_bond}` : ''} · ❔ ${m.compte.muet}`;
   });
   const moyenne = membres.reduce((n, m) => n + m.venues, 0) / presences.length;
   const tete = [
     `**${presences.length}** présence${presences.length > 1 ? 's' : ''} · **${moyenne.toFixed(1).replace('.', ',')}** venue${moyenne >= 2 ? 's' : ''} en moyenne`,
-    '-# % = venues (à l\'heure ou en retard) hors absences déclarées · ❌ absent · 🚫 absence déclarée · ❔ sans réponse', '',
+    '-# % = venues (à l\'heure ou en retard) hors absences déclarées · ❌ absent · 🚫 absence déclarée · 👻 annoncé, pas venu · ❔ sans réponse', '',
   ];
   return decouper(titre, tete, lignes);
 }
@@ -142,6 +142,7 @@ export async function embedFiche(client: Client, guildId: string, userId: string
       { name: '⏳ En retard', value: String(m.compte.retard), inline: true },
       { name: '❌ Absent', value: `${m.compte.absent}${m.compte.declare ? ` (+ ${m.compte.declare} déclarée${m.compte.declare > 1 ? 's' : ''})` : ''}`, inline: true },
       { name: '❔ Sans réponse', value: String(m.compte.muet), inline: true },
+      ...(m.compte.faux_bond ? [{ name: '👻 Annoncé, pas venu', value: String(m.compte.faux_bond), inline: true }] : []),
       { name: 'Dernières présences', value: dernieres.join('\n').slice(0, 1024) },
     );
 }

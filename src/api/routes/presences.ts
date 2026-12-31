@@ -31,7 +31,7 @@ async function repondre(req: Request, res: Response, userId?: string): Promise<v
   }));
   res.json({
     range: { since: instantParis(lundi, 0), until: instantParis(lundi + 7, 0) },
-    presences: presences.map(p => ({ id: p.id, date: p.date, informations: p.informations })),
+    presences: presences.map(p => ({ id: p.id, date: p.date, informations: p.informations, pointee: p.pointeePar != null })),
     membres: await avecNoms(guildId, lignes),
   });
 }

@@ -627,6 +627,7 @@ client.on('interactionCreate', async (interaction) => {
       if (cid.startsWith('act_select_')) return await quotas.handleSelect(interaction);
       if (cid.startsWith('avert_select_')) return await avertissements.handleUserSelect(interaction);
       if (cid.startsWith('abs_select_')) return await absences.handleUserSelect(interaction);
+      if (cid.startsWith('pres_select_')) return await presences.handleUserSelect(interaction);
       if (cid === 'suivi_select_membre') return await suiviPresences.handleUserSelect(interaction);
       return;
     }

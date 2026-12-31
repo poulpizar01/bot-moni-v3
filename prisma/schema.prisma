@@ -549,6 +549,8 @@ model Presence {
   createdAt     DateTime  @default(now()) @map("created_at")
   annuleeAt     DateTime? @map("annulee_at")
   clotureAt     DateTime? @map("cloture_at")
+  /// Dernier responsable ayant pointé qui est réellement venu — nul tant que personne ne l'a fait.
+  pointeePar    String?   @map("pointee_par")
 
   @@index([guildId, date])
   @@map("presences")
@@ -566,6 +568,8 @@ model PresenceReponse {
   /// Heure d'arrivée annoncée (statut `retard`).
   arrivee    DateTime?
   reponduAt  DateTime @default(now()) @map("repondu_at")
+  /// Écart constaté au pointage : venu sans l'avoir annoncé (`true`), annoncé mais pas venu (`false`). Nul : la réponse fait foi.
+  venu       Boolean?
 
   @@id([guildId, presenceId, userId])
   @@index([guildId, userId])

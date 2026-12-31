@@ -20,6 +20,9 @@
  * SÉLECTION EXPLICITE (choisir lequel modifier, ou "nouvel horaire") plutôt
  * que par un matching silencieux sur le texte de l'horaire — l'admin voit
  * toujours les données existantes avant de les écraser.
+ *
+ * « Lancer une présence » ouvre le formulaire de modules/presences.ts
+ * prérempli avec un objectif de la semaine affichée.
  */
 import {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, ModalBuilder,
@@ -64,7 +67,8 @@ function formatDateCourt(ms: number): string {
   return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
-async function getSemaineAffichee(guildId: string): Promise<number> {
+/** Début (dimanche 19h) de la semaine que montre le panneau. */
+export async function getSemaineAffichee(guildId: string): Promise<number> {
   const raw = await db.getSetting(guildId, WEEK_SETTING_KEY);
   return raw ? Number(raw) : weekStartOf(Date.now());
 }
@@ -155,6 +159,8 @@ export async function initPermanentMessage(client: Client, guildId: string): Pro
       new ButtonBuilder().setCustomId('planning_ajouter').setLabel('Ajouter un objectif').setStyle(ButtonStyle.Primary).setEmoji('➕'),
       new ButtonBuilder().setCustomId('planning_modifier').setLabel('Modifier un objectif').setStyle(ButtonStyle.Secondary).setEmoji('✏️'),
       new ButtonBuilder().setCustomId('planning_supprimer').setLabel('Supprimer un objectif').setStyle(ButtonStyle.Danger).setEmoji('🗑️'),
+      // Traité par modules/presences.ts : ouvert aux responsables des présences, pas seulement aux admins.
+      new ButtonBuilder().setCustomId('pres_planning').setLabel('Lancer une présence').setStyle(ButtonStyle.Success).setEmoji('📅'),
     );
     const semaineCourante = weekStartOf(Date.now());
     const rowNav = new ActionRowBuilder<ButtonBuilder>().addComponents(

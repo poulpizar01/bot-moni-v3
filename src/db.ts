@@ -2072,15 +2072,15 @@ export type StatutReponse = 'present' | 'retard' | 'absent' | 'sans_reponse';
 export interface PresenceRow {
   id: number; date: number; informations: string; auteurId: string;
   channelId: string; messageId: string | null; recurrenceId: number | null;
-  rappelsJusqua: number; createdAt: number; annulee: boolean; close: boolean;
+  rappelsJusqua: number; createdAt: number; annulee: boolean; close: boolean; pointeePar: string | null;
 }
-export interface PresenceReponseRow { userId: string; statut: StatutReponse; arrivee: number | null }
+export interface PresenceReponseRow { userId: string; statut: StatutReponse; arrivee: number | null; venu: boolean | null }
 
 type PresenceDb = Prisma.PresenceGetPayload<Record<string, never>>;
 const mapPresence = (r: PresenceDb): PresenceRow => ({
   id: r.id, date: toMs(r.date), informations: r.informations, auteurId: r.auteurId,
   channelId: r.channelId, messageId: r.messageId, recurrenceId: r.recurrenceId,
-  rappelsJusqua: toMs(r.rappelsJusqua), createdAt: toMs(r.createdAt), annulee: !!r.annuleeAt, close: !!r.clotureAt,
+  rappelsJusqua: toMs(r.rappelsJusqua), createdAt: toMs(r.createdAt), annulee: !!r.annuleeAt, close: !!r.clotureAt, pointeePar: r.pointeePar,
 });
 const PRESENCE_OUVERTE = { annuleeAt: null, clotureAt: null };
 
@@ -2118,13 +2118,13 @@ export async function getPresencesEntre(guildId: string, debut: number, fin: num
 
 export async function getPresenceReponses(guildId: string, presenceId: number): Promise<PresenceReponseRow[]> {
   const rows = await prisma.presenceReponse.findMany({ where: { guildId, presenceId }, orderBy: { reponduAt: 'asc' } });
-  return rows.map(r => ({ userId: r.userId, statut: r.statut as StatutReponse, arrivee: r.arrivee ? toMs(r.arrivee) : null }));
+  return rows.map(r => ({ userId: r.userId, statut: r.statut as StatutReponse, arrivee: r.arrivee ? toMs(r.arrivee) : null, venu: r.venu }));
 }
 
 /** Réponses à plusieurs présences à la fois — d'une seule personne si `userId` est fourni. */
 export async function getReponsesDe(guildId: string, presenceIds: number[], userId?: string): Promise<Array<PresenceReponseRow & { presenceId: number }>> {
   const rows = await prisma.presenceReponse.findMany({ where: { guildId, userId, presenceId: { in: presenceIds } } });
-  return rows.map(r => ({ presenceId: r.presenceId, userId: r.userId, statut: r.statut as StatutReponse, arrivee: r.arrivee ? toMs(r.arrivee) : null }));
+  return rows.map(r => ({ presenceId: r.presenceId, userId: r.userId, statut: r.statut as StatutReponse, arrivee: r.arrivee ? toMs(r.arrivee) : null, venu: r.venu }));
 }
 
 /** Réponses, report et clôture d'une même présence passent un par un. */
@@ -2157,6 +2157,39 @@ export async function cloturerPresence(guildId: string, id: number, attendus: st
       data: attendus.map(userId => ({ guildId, presenceId: id, userId, statut: 'sans_reponse' })), skipDuplicates: true,
     });
     return true;
+  });
+}
+
+/**
+ * Pointe des personnes venues (ou non) à une présence close. Seul l'écart avec
+ * la réponse est gardé : pointer « venu » quelqu'un qui l'avait annoncé efface
+ * un pointage contraire. `false` si la présence n'est pas close.
+ */
+export async function pointerPresence(guildId: string, id: number, userIds: string[], venu: boolean, par: string): Promise<boolean> {
+  return prisma.$transaction(async tx => {
+    await presenceLock(tx, guildId, id);
+    const { count } = await tx.presence.updateMany({ where: { id, guildId, annuleeAt: null, clotureAt: { not: null } }, data: { pointeePar: par } });
+    if (!count) return false;
+    const annonces = new Set((await tx.presenceReponse.findMany({
+      where: { guildId, presenceId: id, userId: { in: userIds }, statut: { in: ['present', 'retard'] } }, select: { userId: true },
+    })).map(r => r.userId));
+    for (const userId of userIds) {
+      const ecart = annonces.has(userId) === venu ? null : venu;
+      await tx.presenceReponse.upsert({
+        where: { guildId_presenceId_userId: { guildId, presenceId: id, userId } },
+        create: { guildId, presenceId: id, userId, statut: 'sans_reponse', venu: ecart }, update: { venu: ecart },
+      });
+    }
+    return true;
+  });
+}
+
+/** Retire tout le pointage d'une présence : les réponses font de nouveau foi. */
+export async function effacerPointage(guildId: string, id: number): Promise<void> {
+  await prisma.$transaction(async tx => {
+    await presenceLock(tx, guildId, id);
+    await tx.presence.updateMany({ where: { id, guildId }, data: { pointeePar: null } });
+    await tx.presenceReponse.updateMany({ where: { guildId, presenceId: id }, data: { venu: null } });
   });
 }
 

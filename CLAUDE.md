@@ -83,7 +83,7 @@ Panneau permanent du salon `avertissements` (`/config channel set`), absent de r
 - **Ping** : chaque personne avertie est mentionnée dans le salon par un message explicatif supprimé 12h plus tard. L'échéance est stockée en base (setting `avertissements_pings`) et traitée par un cron toutes les 10 min (`deleteExpiredPings`) — jamais un `setTimeout`, qu'un redémarrage ferait oublier. Le salon est protégé contre la suppression par réaction 🗑️.
 - **Purge** : seul un porteur du rôle membre peut être averti ; ses avertissements sont supprimés dès qu'il perd ce rôle (`guildMemberUpdate`) ou quitte le serveur (`guildMemberRemove`, d'où `Partials.GuildMember`), et au démarrage (`reconcile`) pour ce qui s'est passé bot arrêté. Un échec de lecture des membres ne purge rien. Sans rôle membre configuré, rien n'est jamais purgé.
 
-## Présences et absences (`src/modules/presences.ts`, `src/modules/absences.ts`) — propre à cette instance
+## Présences et absences (`src/modules/presences.ts`, `absences.ts`, `suivi-presences.ts`) — propre à cette instance
 
 Remplacent le bot tiers « Présence BOT ». Salons `presences` et `absences`, tables `presences`, `presence_reponses`, `presence_recurrences`, `absences`.
 
@@ -96,7 +96,10 @@ Remplacent le bot tiers « Présence BOT ». Salons `presences` et `absences`, t
 - **Absences écrites en phrase** : `absence-parser.ts`, fonction pure. En cas de doute, `doute`, jamais une date devinée. Toute modification passe par `npx tsx scripts/check-absences.ts`, en ajoutant le cas corrigé ; jamais de vrai message de membre dans ce fichier.
 - **Salon des absences lu par curseur unique** (`absences_last_msg`, `<salon>:<message>`) : temps réel, démarrage et nouvelle session appellent tous `lireSalon`. L'absence et le curseur sont écrits dans la même transaction. Changer de salon repart de maintenant.
 - **Pas de validation des absences**, déclaration possible jusqu'à 14 jours après coup, aucun avertissement automatique pour ceux qui ne répondent pas : décisions explicites de l'utilisateur.
-- **Semaine de suivi des présences = lundi au dimanche** (décision explicite de l'utilisateur), contrairement aux quotas et à la paie (dimanche 19h).
+- **Semaine de suivi des présences = lundi au dimanche** (décision explicite de l'utilisateur), contrairement aux quotas et à la paie (dimanche 19h) — y compris pour `?week=` sur `/api/presences`.
+- **Le suivi des autres est réservé aux admins** (`/presences`, API), chacun voyant le sien : « Mon Suivi » répond donc en éphémère. Ce bouton réunit quota, paie et présences (la rangée des vues est limitée à 5 boutons).
+- **Récapitulatif hebdomadaire** : étape `presences` de `quotas.publishWeek` (dimanche 19h, salon `bilan`), puis le même message est réécrit (`suivi-presences.majRecap`) à la clôture d'une présence du dimanche soir ou quand une absence déclarée après coup change le résultat. Il doit tenir en UN message : deux embeds au plus, sous 6000 caractères au total.
+- **Une seule règle de statut** : `presences.statutRetenu`, partagée par le message de la présence, le suivi et l'API.
 
 ## Scripts d'investigation & de correction ponctuelle
 
@@ -240,7 +243,7 @@ Différences volontaires, à préserver à chaque reprise :
   - Vérifier toute reprise en lançant l'ancienne et la nouvelle API côte à côte sur la copie de prod (client Discord simulé) et en comparant les réponses JSON route par route.
 - **Items par défaut** : ordre Argent, Argent Sale, munitions (migration locale `20261016170000_ordre_argent_stock`, uniquement les ordres négatifs). Nos 12 items propres à l'instance (voir section piège n°1), dont « Vénia », « Fleur Séchée », « Cendre Noir » (labo Vénia, orthographe vérifiée avec l'utilisateur), **plus désormais la liste complète de roxwood** (vérifiée via les vrais logs plutôt que reprise telle quelle) — seuls « Or Rouge » et « Outil de crochetage » (faux, voir piège n°1) en restent exclus.
 - **Avertissements** : module entier propre à cette instance (voir section dédiée) — table `avertissements`, rôle de salon `avertissements`, événements de membres dans `index.ts`.
-- **Présences et absences** : modules entiers propres à cette instance (voir section dédiée) — tables, rôles de salon `presences`/`absences`, rôle `presences`, groupe `/config presence`, commande `/presence`.
+- **Présences et absences** : modules entiers propres à cette instance (voir section dédiée) — tables, rôles de salon `presences`/`absences`, rôle `presences`, groupe `/config presence`, commandes `/presence` et `/presences`, route `/api/presences`, bouton « Mon Suivi » à la place de « Mon Quota » et « Ma Paie ».
 - **Manuel** : `MANUEL_URL` pointe vers le manuel de CETTE instance, pas celui de roxwood.
 - **Pas de `.github/workflows/ci.yml`** : le jeton `gh` de ce serveur n'a pas le scope `workflow`, GitHub refuse tout push qui ajoute un workflow. Ne pas le reprendre de roxwood sans avoir d'abord lancé `gh auth refresh -h github.com -s workflow`.
 - **Noms** : `bot-moni-v3` partout (compose, service systemd, base `bot_moni_v3`) ; Caddy plutôt que nginx (`deploy/nginx-*.conf` de roxwood non repris).

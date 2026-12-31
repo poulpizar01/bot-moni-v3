@@ -52,6 +52,7 @@ import rolesRouter from './routes/roles';
 import argentRouter from './routes/argent';
 import recordsRouter from './routes/records';
 import planningRouter from './routes/planning';
+import presencesRouter from './routes/presences';
 
 /** Démarre l'API REST. N'a d'effet que si `API_PORT` est défini dans `.env` — absent = API désactivée, déploiement existant inchangé. */
 export function startApiServer(client: Client): void {
@@ -148,6 +149,7 @@ export function startApiServer(client: Client): void {
   api.use('/garages', garagesRouter);
   api.use('/records', recordsRouter);
   api.use('/planning', planningRouter);
+  api.use('/presences', presencesRouter);
   api.use('/roles', rolesRouter(client));
   app.use('/api', api);
 

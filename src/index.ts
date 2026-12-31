@@ -46,6 +46,7 @@ import * as avertissements from './modules/avertissements';
 import * as planning from './modules/planning';
 import * as presences from './modules/presences';
 import * as absences from './modules/absences';
+import * as suiviPresences from './modules/suivi-presences';
 import { startApiServer } from './api/server';
 import { assertAuthEnv } from './api/auth';
 
@@ -87,6 +88,7 @@ async function deployCommandsForGuild(guildId: string): Promise<void> {
     ...ventes.getCommands(),
     ...garages.getCommands(),
     ...presences.getCommands(),
+    ...suiviPresences.getCommands(),
     ...configModule.getCommands(guildId),
   ].map(c => c.data.toJSON());
 
@@ -564,6 +566,7 @@ client.on('interactionCreate', async (interaction) => {
       if (interaction.commandName === 'listusers') return await ventes.handleListUsersCommand(interaction);
       if (interaction.commandName === 'fourrieres') return await garages.handleClassementCommand(interaction);
       if (interaction.commandName === 'presence') return await presences.handleCommand(interaction);
+      if (interaction.commandName === 'presences') return await suiviPresences.handleCommand(interaction);
       return;
     }
 
@@ -577,7 +580,7 @@ client.on('interactionCreate', async (interaction) => {
     if (interaction.isButton()) {
       const cid = interaction.customId;
 
-      if (cid === 'view_quota' || cid === 'view_paie' || cid === 'view_classement' || cid === 'view_bilan' || cid === 'view_minuterie' ||
+      if (cid === 'view_suivi' || cid === 'view_classement' || cid === 'view_bilan' || cid === 'view_minuterie' ||
           (cid.startsWith('act_') && !cid.startsWith('act_select_'))) {
         return await quotas.handleButton(interaction);
       }
@@ -587,6 +590,7 @@ client.on('interactionCreate', async (interaction) => {
       if (cid.startsWith('avert_')) return await avertissements.handleButton(interaction);
       if (cid.startsWith('planning_') && !cid.startsWith('planning_select_')) return await planning.handleButton(interaction);
       if (cid.startsWith('pres_')) return await presences.handleButton(interaction);
+      if (cid.startsWith('suivi_vue:')) return await suiviPresences.handleButton(interaction);
       if (cid.startsWith('abs_')) return await absences.handleButton(interaction);
       return;
     }
@@ -623,6 +627,7 @@ client.on('interactionCreate', async (interaction) => {
       if (cid.startsWith('act_select_')) return await quotas.handleSelect(interaction);
       if (cid.startsWith('avert_select_')) return await avertissements.handleUserSelect(interaction);
       if (cid.startsWith('abs_select_')) return await absences.handleUserSelect(interaction);
+      if (cid === 'suivi_select_membre') return await suiviPresences.handleUserSelect(interaction);
       return;
     }
   } catch (err) {

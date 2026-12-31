@@ -34,6 +34,7 @@ import { estMembre, peutGererPresences } from '../permissions';
 import { fetchMessageOrNull, findRecentByTitle, upsertPanel } from '../permanent-message';
 import { SerialRunner } from '../serial';
 import { instantParis, jourParis, lireHeure } from '../absence-parser';
+import { majRecap } from './suivi-presences';
 
 const PANEL_TITLE = '📅 Présences';
 const PANEL_SETTING_KEY = 'presences_message_id';
@@ -73,7 +74,7 @@ export function minutesParis(ms: number): number {
   const g = (t: string) => Number(p.find(x => x.type === t)!.value);
   return g('hour') * 60 + g('minute');
 }
-const formatHeure = (ms: number): string => formatMinutes(minutesParis(ms));
+export const formatHeure = (ms: number): string => formatMinutes(minutesParis(ms));
 const formatDate = (ms: number): string => `${formatJour(jourParis(ms))} à ${formatHeure(ms)}`;
 
 /** 90 → « 1 h 30 », 30 → « 30 min ». */
@@ -98,7 +99,7 @@ export function lister(elements: string[], sep: string): string {
 const LECTURE_MEMBRES_MS = 15 * 60_000;
 const lecturesMembres = new Map<string, number>();
 
-async function membresAttendus(client: Client, guildId: string): Promise<Map<string, GuildMember>> {
+export async function membresAttendus(client: Client, guildId: string): Promise<Map<string, GuildMember>> {
   const roleId = configStore.get(guildId).MEMBER_ROLE_ID;
   const guild = client.guilds.cache.get(guildId);
   if (!roleId || !guild) return new Map();
@@ -107,6 +108,15 @@ async function membresAttendus(client: Client, guildId: string): Promise<Map<str
     lecturesMembres.set(guildId, Date.now());
   }
   return new Map(guild.members.cache.filter(m => !m.user.bot && m.roles.cache.has(roleId)));
+}
+
+export type StatutRetenu = 'present' | 'retard' | 'absent' | 'declare' | 'muet';
+
+/** Ce qui compte pour une personne : venir l'emporte sur l'absence déclarée, qui l'emporte sur « Absent » et sur l'absence de réponse. */
+export function statutRetenu(statut: db.StatutReponse | undefined, absenceDeclaree: boolean): StatutRetenu {
+  if (statut === 'present' || statut === 'retard') return statut;
+  if (absenceDeclaree) return 'declare';
+  return statut === 'absent' ? 'absent' : 'muet';
 }
 
 interface Etat {
@@ -118,15 +128,20 @@ interface Etat {
 async function lireEtat(client: Client, guildId: string, p: db.PresenceRow): Promise<Etat> {
   const [reponses, absentsDeclares] = await Promise.all([db.getPresenceReponses(guildId, p.id), db.getAbsentsA(guildId, p.date)]);
   const attendus = p.close || p.annulee ? reponses.map(r => r.userId) : [...(await membresAttendus(client, guildId)).keys()];
-  const parStatut = (s: db.StatutReponse) => reponses.filter(r => r.statut === s);
-  const venus = new Set([...parStatut('present'), ...parStatut('retard')].map(r => r.userId));
-  const declares = attendus.filter(id => absentsDeclares.has(id) && !venus.has(id));
-  const absents = parStatut('absent').map(r => r.userId).filter(id => !declares.includes(id));
-  const connus = new Set([...venus, ...declares, ...absents]);
-  return {
-    presents: parStatut('present').map(r => r.userId), retards: parStatut('retard'),
-    absents, declares, muets: attendus.filter(id => !connus.has(id)),
-  };
+  const etat: Etat = { presents: [], retards: [], absents: [], declares: [], muets: [] };
+  const parPersonne = new Map(reponses.map(r => [r.userId, r]));
+  // Répondants d'abord : l'ordre d'affichage est celui des réponses.
+  for (const userId of new Set([...parPersonne.keys(), ...attendus])) {
+    const r = parPersonne.get(userId);
+    switch (statutRetenu(r?.statut, absentsDeclares.has(userId))) {
+      case 'present': etat.presents.push(userId); break;
+      case 'retard': etat.retards.push({ userId, arrivee: r!.arrivee }); break;
+      case 'absent': etat.absents.push(userId); break;
+      case 'declare': etat.declares.push(userId); break;
+      case 'muet': etat.muets.push(userId);
+    }
+  }
+  return etat;
 }
 
 const titreDe = (p: db.PresenceRow): string => `📅 Présence — ${formatDate(p.date)}`;
@@ -230,7 +245,10 @@ function rafraichir(client: Client, guildId: string, id: number): Promise<void> 
 
 /** Absence ajoutée, modifiée ou retirée sur [`debut`, `fin`[ : les présences de la période changent, closes comprises. */
 export async function rafraichirEntre(client: Client, guildId: string, debut: number, fin: number): Promise<void> {
-  for (const p of await db.getPresencesEntre(guildId, debut, fin)) await rafraichir(client, guildId, p.id);
+  for (const p of await db.getPresencesEntre(guildId, debut, fin)) {
+    await rafraichir(client, guildId, p.id);
+    if (p.close) await majRecap(client, guildId, p.date, false);
+  }
 }
 
 /** Les horaires de rappel figurent au pied de chaque présence. */
@@ -628,6 +646,7 @@ export async function tick(client: Client, guildId: string): Promise<void> {
           if (await db.cloturerPresence(guildId, p.id, attendus)) {
             changement = true;
             await rafraichir(client, guildId, p.id);
+            await majRecap(client, guildId, p.date, true);
           }
         } else if (p.messageId) await envoyerRappel(client, guildId, p);
         // Publication interrompue : la minute laisse à celle en cours le temps d'enregistrer son message.

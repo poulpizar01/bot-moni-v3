@@ -59,6 +59,7 @@ import * as configStore from '../config-store';
 import type { ActivityTypeConfig, SalaryTierEntry } from '../config-store';
 import * as alertes from './alertes';
 import * as garages from './garages';
+import { embedFiche, lundiDe, publierRecap } from './suivi-presences';
 import { isAdmin } from '../permissions';
 import { replyAutoDelete, updateAutoDelete } from '../interaction-helpers';
 import { buildChunkedEmbeds } from '../embed-chunks';
@@ -143,7 +144,7 @@ function summarizeByQuotaType(guildId: string, map: Record<string, { count: numb
 
 /**
  * Résumé de quota d'un joueur : une somme par catégorie de quota, plus la
- * carte brute de toutes ses stats. Pour un seul joueur (vue "Mon Quota"/"Ma
+ * carte brute de toutes ses stats. Pour un seul joueur (vue "Mon Suivi"/"Ma
  * Paie") — pour tous les joueurs suivis à la fois, voir
  * `getAllUserQuotaSummaries` (une seule requête au lieu d'une par joueur).
  */
@@ -758,7 +759,7 @@ function bucketOf(cfg: ActivityTypeConfig): 0 | 1 | 2 {
  * rangées d'activités déclarables (`panelButton: true` ET `enabled` pour le
  * tier courant — voir config-store.ts, triées par ordre d'affichage), un menu
  * déroulant de repli si ça déborde (limite Discord de 5 boutons/rangée × 5
- * rangées/message), puis la rangée fixe des vues (mon quota, ma paie,
+ * rangées/message), puis la rangée fixe des vues (mon suivi,
  * classement, bilan, minuterie).
  *
  * Les boutons sont groupés par {@link bucketOf} : une nouvelle rangée démarre
@@ -824,8 +825,7 @@ function buildButtonRows(guildId: string) {
   const btn = (id: string, label: string, style = ButtonStyle.Secondary) =>
     new ButtonBuilder().setCustomId(id).setLabel(label).setStyle(style);
   rows.push(new ActionRowBuilder<ButtonBuilder>().addComponents(
-    btn('view_quota', 'Mon Quota'),
-    btn('view_paie', 'Ma Paie'),
+    btn('view_suivi', 'Mon Suivi', ButtonStyle.Primary),
     btn('view_classement', 'Classement Groupe'),
     btn('view_bilan', 'Bilan Groupe'),
     btn('view_minuterie', '⏱️ Minuterie'),
@@ -994,13 +994,18 @@ export async function handleButton(interaction: ButtonInteraction): Promise<void
   const id = interaction.customId;
   const guildId = interaction.guildId!;
 
-  if (id === 'view_quota') {
-    const member = interaction.guild ? await interaction.guild.members.fetch(interaction.user.id).catch(() => null) : null;
-    return replyAutoDelete(interaction, { embeds: [await buildQuotaEmbed(guildId, interaction.user.id, member)] });
-  }
-  if (id === 'view_paie') {
-    const member = interaction.guild ? await interaction.guild.members.fetch(interaction.user.id).catch(() => null) : null;
-    return replyAutoDelete(interaction, { embeds: [await buildPayEmbed(guildId, interaction.user.id, member)] });
+  if (id === 'view_suivi') {
+    // Visible par la personne seule : le suivi des présences n'est ouvert qu'aux admins.
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const userId = interaction.user.id;
+    const member = interaction.guild ? await interaction.guild.members.fetch(userId).catch(() => null) : null;
+    const depuis = Number((await db.getSetting(guildId, LAST_RESET_KEY)) || 0);
+    const periode = { text: depuis ? `Période : depuis le ${formatDateTime(depuis).slice(0, -3)}` : 'Période : semaine en cours' };
+    const [quota, paie, presences] = await Promise.all([
+      buildQuotaEmbed(guildId, userId, member), buildPayEmbed(guildId, userId, member), embedFiche(interaction.client, guildId, userId),
+    ]);
+    await interaction.editReply({ embeds: [quota.setFooter(periode), paie.setFooter(periode), presences] });
+    return;
   }
   if (id === 'view_classement') {
     // Le classement fait un fetch membre par ligne : avec beaucoup de membres
@@ -1554,16 +1559,16 @@ async function publishPendingWeeks(client: Client, guildId: string): Promise<voi
   const pending = await db.getPendingPublications(guildId, PUBLICATION_KEY);
   if (!pending.length) return;
   for (const week of pending) await publishWeek(client, guildId, week, () => db.setPendingPublications(guildId, PUBLICATION_KEY, pending));
-  await db.setPendingPublications(guildId, PUBLICATION_KEY, pending.filter(week => !(week.bilan && week.paie && week.fourrieres && week.records)));
+  await db.setPendingPublications(guildId, PUBLICATION_KEY, pending.filter(week => !(week.bilan && week.paie && week.fourrieres && week.records && week.presences)));
 }
 
-/** Les étapes de publication d'une semaine close (bilan, paie, fourrières, records), chacune indépendante : une étape en échec n'empêche pas les autres et sera retentée. */
+/** Les étapes de publication d'une semaine close (bilan, paie, fourrières, records, présences), chacune indépendante : une étape en échec n'empêche pas les autres et sera retentée. */
 async function publishWeek(client: Client, guildId: string, week: db.PendingPublication, save: () => Promise<void>): Promise<void> {
   const c = configStore.get(guildId);
   const range: QuotaRange = { since: week.since, until: week.until };
   const debut = week.since > 0 ? week.since : week.until - 7 * 24 * 60 * 60 * 1000;
   const entete = `${formatDate(debut)} — ${formatDate(week.until)}`;
-  const etape = async (nom: 'bilan' | 'paie' | 'fourrieres' | 'records', fn: () => Promise<void>) => {
+  const etape = async (nom: 'bilan' | 'paie' | 'fourrieres' | 'records' | 'presences', fn: () => Promise<void>) => {
     if (week[nom]) return;
     try {
       await fn();
@@ -1610,6 +1615,9 @@ async function publishWeek(client: Client, guildId: string, week: db.PendingPubl
   await etape('fourrieres', () => garages.resetFourrieresHebdo(client, guildId, entete, week.until));
 
   await etape('records', () => checkAndUpdateRecords(guildId, range));
+
+  // Semaine du lundi au dimanche qui se termine ce dimanche, pas la période de paie.
+  await etape('presences', () => publierRecap(client, guildId, lundiDe(week.until)));
 }
 
 // ─── RECORDS HEBDOMADAIRES (top 3, voir `src/api/routes/records.ts`) ──────────

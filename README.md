@@ -253,6 +253,8 @@ Niveau d'accès de base : **membre du serveur Discord porteur du rôle membre** 
 | `GET /api/garages/vehicles` | Membre | Véhicules actuellement sortis et pas encore rangés — qui a quel véhicule dehors |
 | `GET /api/garages/impounds` | Admin | Classement cumulé des mises en fourrière, avec le montant indicatif (350$/fourrière, aucune facturation automatique) — même restriction que `/fourrieres` côté Discord |
 | `GET /api/records` | Membre | Top 3 hebdomadaire par catégorie de quota (`actions`, `vente`, `labos`, `recolte`), en portée `individuel` (joueur) et `groupe` (guilde entière) — calculé une fois par semaine close, jamais à la lecture ; chaque entrée porte `weekUntil` (ms) et `week` (`AAAA-Www`, dérivé de `weekUntil`) |
+| `GET /api/presences?week=` | Membre/Admin | Suivi des présences terminées de la semaine, **du lundi au dimanche** : un admin reçoit tout le groupe, un membre sa seule ligne (réponses, compte par statut, taux de venue) |
+| `GET /api/presences/:userId?week=` | Soi-même/Admin | Même contenu pour un joueur précis |
 | `GET /api/planning?week=` | Membre | Objectifs de planning RP de la semaine demandée — passée, courante **ou future** (par jour précis ou "toute la semaine") |
 
 Les lignes des routes de groupe (`/api/quotas`, `/api/quotas/pay`, `/api/quotas/ranking`, `/api/ventes`, `/api/armurerie/ammo/history`, `/api/armurerie/ammo/production`, `/api/records`) portent un champ `name` (nom en jeu, sinon dernier pseudo Discord — voir `src/api/noms.ts`) ; `name` est `null` sur les entrées `groupe` de `/api/records` (pas de joueur associé). `/api/stocks` et `/api/stocks/:channelId` ajoutent à chaque ligne la configuration de l'item (`name`, `group`, `vente`, `visibleStock`, `laboLie`, `laboLieRole`, `stockMultiplier`).
@@ -265,7 +267,7 @@ Les 7 endpoints `/api/quotas*` qui acceptent `?week=` (tous sauf `/cooldowns` et
 
 **Limite à connaître** : les objectifs (`/config quota`), taux de paie (`/config salaire`) et paliers (`/config palier`) ne sont **pas historisés** — seule la valeur actuelle existe en base. Une requête sur une semaine passée applique donc les objectifs/taux/paliers *actuels* à l'activité de cette semaine-là, pas ceux réellement en vigueur à l'époque si l'admin les a changés depuis (n'affecte pas `/api/ventes`, qui ne dépend d'aucun taux). Si ça devient un problème pour `/api/quotas*`, il faudrait historiser `QuotaTarget`/`SalaryRate`/`SalaryTier` (nouvelle table, logique de résolution "valeur en vigueur à telle date") — pas fait pour l'instant.
 
-**Exception** : `/api/planning` accepte aussi `?week=` pour une semaine **future** — contrairement à tous les endpoints ci-dessus (où une semaine future serait toujours vide), c'est l'usage normal du planning : les HG préparent les objectifs en avance via la navigation ◀/▶ du panneau Discord, et le site peut afficher la semaine prochaine avant qu'elle ne commence.
+**Exceptions** : `/api/presences` compte la semaine ISO du lundi au dimanche, et non la période de paie du dimanche 19h. `/api/planning` accepte aussi `?week=` pour une semaine **future** — contrairement à tous les endpoints ci-dessus (où une semaine future serait toujours vide), c'est l'usage normal du planning : les HG préparent les objectifs en avance via la navigation ◀/▶ du panneau Discord, et le site peut afficher la semaine prochaine avant qu'elle ne commence.
 
 ### Types de taxe (`?type=`)
 
@@ -335,7 +337,7 @@ Objectif hebdomadaire par catégorie de quota (`actions`, `vente`, `recolte`, `l
 **Rappel du dimanche (catégorie `vente`)** : le dimanche de 00h à 19h (heure de Paris), un message dans le salon `quotas` mentionne chaque membre mappé encore sous son objectif de vente, avec son compte, du plus loin au plus proche de l'objectif. Il se met à jour à chaque vente confirmée et à chaque changement de l'objectif vente, et disparaît au reset de 19h (ou dès que l'objectif vente est retiré).
 
 ### `/config salaire`
-Taux de paie ($ par unité) par catégorie de quota — mêmes catégories que `/config quota`. **Une catégorie sans taux configuré ne génère aucune paie**, même si des activités lui sont rattachées : "Ma Paie" et la paie hebdomadaire n'affichent que les catégories ayant un taux (ou, pour "vente" uniquement, un palier — voir `/config palier` ci-dessous).
+Taux de paie ($ par unité) par catégorie de quota — mêmes catégories que `/config quota`. **Une catégorie sans taux configuré ne génère aucune paie**, même si des activités lui sont rattachées : "Ma Paie" (dans le bouton "Mon Suivi") et la paie hebdomadaire n'affichent que les catégories ayant un taux (ou, pour "vente" uniquement, un palier — voir `/config palier` ci-dessous).
 - `/config salaire set <quota_type> <valeur> [item]` / `remove <quota_type> [item]` / `list`
   - `item` (autocomplete sur les items vendables) : optionnel, utilisable uniquement avec `quota_type: vente` — fixe un taux spécifique à une drogue, qui remplace le taux général "vente" pour elle seule. Un item sans taux spécifique utilise le taux général. Il doit être un item suivi (sinon refusé : un taux sous un nom mal orthographié ne s'appliquerait à aucune vente) ; la casse saisie n'importe pas, le nom exact configuré est enregistré.
 
@@ -359,7 +361,7 @@ Points de classement (entiers, pas des $) par catégorie de quota — **totaleme
 - `/config classement set <quota_type> <valeur> [activite]` / `remove <quota_type> [activite]` / `list`
   - `activite` (choix fixe parmi les activités de catégorie `actions`, pas de texte libre) : optionnel, utilisable uniquement avec `quota_type: actions` — fixe des points spécifiques à une activité précise, qui remplacent le nombre général "actions" pour elle seule.
 
-Contrairement à la paie par item, le calcul des points par activité **ne coûte jamais de requête supplémentaire** : le cache de stats déjà chargé pour "Mon Quota"/le panneau détaille déjà chaque activité individuellement, la catégorie "actions" n'étant qu'un regroupement de clés déjà disponibles.
+Contrairement à la paie par item, le calcul des points par activité **ne coûte jamais de requête supplémentaire** : le cache de stats déjà chargé pour "Mon Suivi"/le panneau détaille déjà chaque activité individuellement, la catégorie "actions" n'étant qu'un regroupement de clés déjà disponibles.
 
 ### `/config presence` — rappels des présences
 - `/config presence rappels <horaires>` : délais des rappels en message privé avant chaque présence, par exemple `6h, 2h, 30min` (valeur par défaut), ou `aucun`. Cinq au plus, entre 5 min et 48 h avant. Effet immédiat, y compris sur les présences déjà lancées.
@@ -398,6 +400,9 @@ Panneau permanent (salon `planning`) : les admins y déclarent des objectifs RP 
 
 ### `src/modules/presences.ts` — Présences
 Salon `presences`. Un responsable (rôle `presences` ou admin) lance une présence avec le bouton **Nouvelle présence** ou `/presence nouvelle` : jour, heure, informations. Le rôle membre est mentionné et chacun répond **Présent**, **En retard** (avec heure d'arrivée) ou **Absent**, réponse modifiable jusqu'à l'heure dite. Ceux qui n'ont pas répondu reçoivent un message privé 6 h, 2 h et 30 min avant (réglable par `/config presence rappels`), dans lequel ils peuvent répondre directement ; un membre qui bloque les messages privés est mentionné dans le salon à la place. Le bouton **Mentionner les sans réponse** les relance à la demande. Présences récurrentes (jours de la semaine, heure, heure de publication, pause) via le panneau ou `/presence recurrentes`. Le rôle membre (`/config role set membre`) est indispensable : il définit qui doit répondre.
+
+### `src/modules/suivi-presences.ts` — Suivi des présences
+Commande `/presences`, réservée aux admins et visible par eux seuls : tableau de la semaine (une ligne par membre, une colonne par présence), taux sur 4 semaines, fiche d'un membre. La semaine va du lundi au dimanche. Le tableau est aussi posté dans le salon `bilan` le dimanche à 19 h avec les autres bilans, puis complété après une présence du dimanche soir ; une absence déclarée après coup le corrige. Chaque membre retrouve sa propre fiche dans le bouton **Mon Suivi** du panneau d'activités, avec son quota et sa paie.
 
 ### `src/modules/absences.ts` — Absences
 Salon `absences`. Un membre signale une absence avec le formulaire, ou l'écrit simplement dans le salon (« absent de vendredi 20h à dimanche »). Une phrase comprise est enregistrée, puis remplacée par une confirmation (Corriger / Annuler) qui s'efface après 10 min ; si les dates ne sont pas comprises, rien n'est enregistré et le formulaire est proposé. Aucune validation n'est demandée. Une absence peut être déclarée jusqu'à 14 jours après coup : elle est signalée comme telle et corrige les présences passées. **Mes absences** permet de modifier ou supprimer les siennes ; un admin gère celles de tout le monde. Un membre absent n'est ni mentionné ni relancé pour les présences concernées.
@@ -463,6 +468,7 @@ bot-moni-v3/
 │   │   ├── planning.ts
 │   │   ├── presences.ts
 │   │   ├── absences.ts
+│   │   ├── suivi-presences.ts
 │   │   └── ventes.ts
 │   └── api/                    # API REST (voir "Interopérabilité")
 │       ├── server.ts

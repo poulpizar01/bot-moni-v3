@@ -1173,7 +1173,7 @@ export async function deleteOldMunitionVentes(guildId: string, beforeTs: number)
 }
 
 /** Une semaine close qui reste à publier (voir `quotas.checkWeeklyReset`) : sa période, et les étapes déjà postées. */
-export interface PendingPublication { since: number; until: number; bilan: boolean; paie: boolean; fourrieres: boolean; records: boolean }
+export interface PendingPublication { since: number; until: number; bilan: boolean; paie: boolean; fourrieres: boolean; records: boolean; presences: boolean }
 
 /** Semaines closes restant à publier, de la plus ancienne à la plus récente. */
 export async function getPendingPublications(guildId: string, key: string): Promise<PendingPublication[]> {
@@ -1237,7 +1237,7 @@ export async function performWeeklyReset(
     if (existing) {
       try { const parsed = JSON.parse(existing.value); pending = Array.isArray(parsed) ? parsed : [parsed]; } catch { /* illisible : remplacée */ }
     }
-    pending.push(...periods.map(period => ({ ...period, bilan: false, paie: false, fourrieres: false, records: false })));
+    pending.push(...periods.map(period => ({ ...period, bilan: false, paie: false, fourrieres: false, records: false, presences: false })));
 
     const upsert = (key: string, value: string) => tx.setting.upsert({
       where: { guildId_key: { guildId, key } },
@@ -2119,6 +2119,12 @@ export async function getPresencesEntre(guildId: string, debut: number, fin: num
 export async function getPresenceReponses(guildId: string, presenceId: number): Promise<PresenceReponseRow[]> {
   const rows = await prisma.presenceReponse.findMany({ where: { guildId, presenceId }, orderBy: { reponduAt: 'asc' } });
   return rows.map(r => ({ userId: r.userId, statut: r.statut as StatutReponse, arrivee: r.arrivee ? toMs(r.arrivee) : null }));
+}
+
+/** Réponses à plusieurs présences à la fois — d'une seule personne si `userId` est fourni. */
+export async function getReponsesDe(guildId: string, presenceIds: number[], userId?: string): Promise<Array<PresenceReponseRow & { presenceId: number }>> {
+  const rows = await prisma.presenceReponse.findMany({ where: { guildId, userId, presenceId: { in: presenceIds } } });
+  return rows.map(r => ({ presenceId: r.presenceId, userId: r.userId, statut: r.statut as StatutReponse, arrivee: r.arrivee ? toMs(r.arrivee) : null }));
 }
 
 /** Réponses, report et clôture d'une même présence passent un par un. */

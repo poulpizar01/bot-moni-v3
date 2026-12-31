@@ -43,7 +43,7 @@ export const CHANNEL_ROLES = [
   'alertes_taxes', 'historique_stock', 'ventes_drogue', 'log_ventes',
   'admin', 'logs_garages', 'labo_heroine', 'labo_sporex',
   'labo_mexicana', 'labo_cannabis', 'labo_cocaine', 'labo_venia',
-  'labo_branche_cannabis', 'avertissements', 'planning',
+  'labo_branche_cannabis', 'labo_roselite', 'avertissements', 'planning',
 ] as const;
 
 export type ChannelRole = (typeof CHANNEL_ROLES)[number];
@@ -134,6 +134,7 @@ const ACTIVITY_TYPES_FIXED: Record<string, Omit<ActivityTypeConfig, 'laboChannel
   labo_cocaine:   { label: 'Labo Cocaïne',  quotaType: 'labos',   cooldownMs: null,   partners: true,  braquageWeeklyLimit: null, labo: true,  quantity: false, panelButton: true,  displayOrder: 17 },
   labo_venia:     { label: 'Labo Vénia',    quotaType: 'labos',   cooldownMs: null,   partners: true,  braquageWeeklyLimit: null, labo: true,  quantity: false, panelButton: true,  displayOrder: 18 },
   labo_branche_cannabis: { label: 'Labo Branche De Cannabis', quotaType: 'labos', cooldownMs: null, partners: true, braquageWeeklyLimit: null, labo: true, quantity: false, panelButton: true, displayOrder: 19 },
+  labo_roselite: { label: 'Labo Rosélite', quotaType: 'labos', cooldownMs: null, partners: true, braquageWeeklyLimit: null, labo: true, quantity: false, panelButton: true, displayOrder: 20 },
 };
 
 /**
@@ -164,6 +165,7 @@ export const LABO_TIERS: Record<string, GroupTier[]> = {
   labo_cocaine: ['organisation'],
   labo_venia: ['petite_frappe'],
   labo_branche_cannabis: ['independant'],
+  labo_roselite: ['gang', 'organisation'],
 };
 
 export interface ItemConfig {

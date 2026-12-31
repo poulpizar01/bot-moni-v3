@@ -97,8 +97,7 @@ export function getCommands(guildId: string) {
     .addSubcommand(s => s
       .setName('set')
       .setDescription('Associe un salon à un rôle fonctionnel du bot')
-      .addStringOption(o => o.setName('role').setDescription('Rôle fonctionnel').setRequired(true)
-        .addChoices(...configStore.CHANNEL_ROLES.map(r => ({ name: r, value: r }))))
+      .addStringOption(o => o.setName('role').setDescription('Rôle fonctionnel').setRequired(true).setAutocomplete(true))
       .addChannelOption(o => o.setName('salon').setDescription('Salon Discord').setRequired(true)
         .addChannelTypes(ChannelType.GuildText)))
     .addSubcommand(s => s
@@ -316,6 +315,10 @@ export async function handleCommand(interaction: ChatInputCommandInteraction): P
 async function handleChannel(interaction: ChatInputCommandInteraction, guildId: string, sub: string): Promise<void> {
   if (sub === 'set') {
     const role = interaction.options.getString('role', true);
+    if (!(configStore.CHANNEL_ROLES as readonly string[]).includes(role)) {
+      await interaction.reply({ content: `❌ Rôle inconnu : **${role}**. Choisis-en un dans la liste proposée.`, flags: MessageFlags.Ephemeral });
+      return;
+    }
     const salon = interaction.options.getChannel('salon', true);
     await configStore.mutate(guildId, () => db.setChannelRole(guildId, role, salon.id));
     // Sans ça, un salon de panneau permanent (quotas/armurerie/taxes/stock)
@@ -792,6 +795,7 @@ const CHANNEL_NAME_BY_ROLE: Partial<Record<configStore.ChannelRole, string>> = {
   labo_cocaine: 'labo-cocaine',
   labo_venia: 'labo-venia',
   labo_branche_cannabis: 'labo-branche-cannabis',
+  labo_roselite: 'labo-roselite',
   avertissements: '⚠️・avertissements',
   planning: '📅・planning',
 };
@@ -852,7 +856,7 @@ export async function initDocumentationMessage(client: Client, guildId: string):
 const CHANNEL_DISPLAY_ORDER: readonly configStore.ChannelRole[] = [
   'documentation',
   'quotas', 'ventes_drogue', 'taxes', 'armurerie',
-  'labo_venia', 'labo_sporex', 'labo_heroine', 'labo_mexicana', 'labo_cannabis', 'labo_cocaine', 'labo_branche_cannabis',
+  'labo_venia', 'labo_sporex', 'labo_heroine', 'labo_mexicana', 'labo_cannabis', 'labo_cocaine', 'labo_branche_cannabis', 'labo_roselite',
   'stock_general', 'paie', 'bilan', 'avertissements',
   'alertes_taxes', 'alertes_braquages', 'alertes_actions',
   'historique_stock', 'log_ventes', 'logs_activites', 'admin',
@@ -873,7 +877,7 @@ export async function applyChannelOrder(guild: Guild, guildId: string): Promise<
 /** Cherche la catégorie d'un salon de labo/panneau déjà existant, pour y créer un nouveau salon de labo au même endroit — `null` si aucun repère (création hors catégorie plutôt que d'échouer). */
 async function resolveLaboCategoryId(interaction: ChatInputCommandInteraction, guildId: string): Promise<string | null> {
   const c = configStore.get(guildId).CHANNELS;
-  const reperes = [c.labo_heroine, c.labo_sporex, c.labo_mexicana, c.labo_cannabis, c.labo_cocaine, c.labo_venia, c.labo_branche_cannabis, c.quotas, c.stock_general];
+  const reperes = [c.labo_heroine, c.labo_sporex, c.labo_mexicana, c.labo_cannabis, c.labo_cocaine, c.labo_venia, c.labo_branche_cannabis, c.labo_roselite, c.quotas, c.stock_general];
   for (const id of reperes) {
     if (!id) continue;
     const channel = await interaction.guild?.channels.fetch(id).catch(() => null);
@@ -1092,6 +1096,7 @@ export async function handleAutocomplete(interaction: AutocompleteInteraction): 
   let source: string[] = [];
   if (group === 'item') source = (await db.getAllItems(interaction.guildId!)).map(i => i.name);
   if (group === 'salaire' || group === 'palier') source = configStore.get(interaction.guildId!).VENTE_ITEMS;
+  if (group === 'channel' && focused.name === 'role') source = [...configStore.CHANNEL_ROLES];
 
   const results = source.filter(v => v.toLowerCase().includes(query)).slice(0, 25);
   await interaction.respond(results.map(v => ({ name: v, value: v }))).catch(() => null);

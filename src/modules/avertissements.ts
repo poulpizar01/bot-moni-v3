@@ -35,7 +35,7 @@ import { isAdmin } from '../permissions';
 import { upsertPanel } from '../permanent-message';
 import { buildChunkedEmbeds, type EmbedChunkSection } from '../embed-chunks';
 import { parisWallClock, parisWallToUtc } from '../paris-time';
-import { SerialRunner } from '../serial';
+import { programmerSuppression, supprimerExpires } from '../delayed-delete';
 
 const PANEL_TITLE = '⚠️ Avertissements';
 const PANEL_SETTING_KEY = 'avertissements_message_id';
@@ -44,9 +44,6 @@ const MAX_PERSONNES = 25;
 
 const PINGS_KEY = 'avertissements_pings';
 const PING_DURATION_MS = 12 * 60 * 60 * 1000;
-interface PendingPing { channelId: string; messageId: string; deleteAt: number }
-/** Les lectures-écritures de la liste `PINGS_KEY` d'une guilde passent une par une. */
-const pingsQueue = new SerialRunner();
 
 /**
  * Personnes choisies dans le menu, en attente du formulaire : l'identifiant
@@ -299,44 +296,16 @@ async function pingAvertis(client: Client, guildId: string, avertis: Array<{ use
       .setFooter({ text: 'Ce message sera supprimé automatiquement dans 12h' });
     try {
       const message = await channel.send({ content: `<@${userId}>`, embeds: [embed], allowedMentions: { users: [userId] } });
-      await pingsQueue.run(guildId, async () => {
-        const list = await getPendingPings(guildId);
-        list.push({ channelId: channel.id, messageId: message.id, deleteAt });
-        await db.setSetting(guildId, PINGS_KEY, JSON.stringify(list));
-      });
+      await programmerSuppression(guildId, PINGS_KEY, message, deleteAt);
     } catch (err) {
       console.error(`[avertissements] ping de ${userId} (${guildId}):`, (err as Error).message);
     }
   }
 }
 
-async function getPendingPings(guildId: string): Promise<PendingPing[]> {
-  const raw = await db.getSetting(guildId, PINGS_KEY);
-  if (!raw) return [];
-  try { return JSON.parse(raw) as PendingPing[]; } catch { return []; }
-}
-
-/** Cron : supprime les messages de ping arrivés à échéance. Un message déjà effacé à la main compte comme supprimé ; une autre erreur le garde pour le passage suivant. */
+/** Cron : supprime les messages de ping arrivés à échéance. */
 export async function deleteExpiredPings(client: Client, guildId: string): Promise<void> {
-  await pingsQueue.run(guildId, async () => {
-    const list = await getPendingPings(guildId);
-    if (!list.length) return;
-    const now = Date.now();
-    const restants: PendingPing[] = [];
-    for (const ping of list) {
-      if (ping.deleteAt > now) { restants.push(ping); continue; }
-      try {
-        const channel = await client.channels.fetch(ping.channelId).catch(() => null);
-        if (channel?.isTextBased()) await channel.messages.delete(ping.messageId);
-      } catch (err) {
-        const code = (err as { code?: number }).code;
-        if (code !== 10008 && code !== 10003) restants.push(ping); // message ou salon inconnu : rien à supprimer
-      }
-    }
-    if (restants.length === list.length) return;
-    if (restants.length) await db.setSetting(guildId, PINGS_KEY, JSON.stringify(restants));
-    else await db.deleteSetting(guildId, PINGS_KEY);
-  });
+  await supprimerExpires(client, guildId, PINGS_KEY);
 }
 
 // ─── PURGE (plus membre du groupe) ────────────────────────────────────────────

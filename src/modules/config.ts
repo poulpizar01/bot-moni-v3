@@ -52,6 +52,8 @@ import * as armurerie from './armurerie';
 import * as alertes from './alertes';
 import * as avertissements from './avertissements';
 import * as planning from './planning';
+import * as presences from './presences';
+import * as absences from './absences';
 import { CONFIRME_VENTE_ITEM } from './ventes';
 import { seedDefaultItems } from '../default-items';
 import { upsertPanel } from '../permanent-message';
@@ -60,6 +62,7 @@ const ROLE_TARGETS = [
   { name: 'Rôle admin (commandes sensibles)', value: 'admin' },
   { name: 'Rôle membre (back-office web)', value: 'membre' },
   { name: 'Rôle accès taxes (back-office web)', value: 'taxes' },
+  { name: 'Rôle présences (lancer et gérer les présences)', value: 'presences' },
 ];
 
 /**
@@ -258,6 +261,15 @@ export function getCommands(guildId: string) {
         .addChannelTypes(ChannelType.GuildCategory))));
 
   cmd.addSubcommandGroup(g => g
+    .setName('presence')
+    .setDescription('Rappels automatiques des présences')
+    .addSubcommand(s => s
+      .setName('rappels')
+      .setDescription('Règle les rappels en message privé envoyés à ceux qui n\'ont pas répondu')
+      .addStringOption(o => o.setName('horaires').setDescription('Délais avant la présence, ex. « 6h, 2h, 30min » — ou « aucun »').setRequired(true)))
+    .addSubcommand(s => s.setName('list').setDescription('Affiche les rappels configurés')));
+
+  cmd.addSubcommandGroup(g => g
     .setName('site-externe')
     .setDescription("Site web externe autorisé à utiliser l'API REST du bot pour cette guilde")
     .addSubcommand(s => s
@@ -307,6 +319,7 @@ export async function handleCommand(interaction: ChatInputCommandInteraction): P
   if (group === 'classement') return handleClassement(interaction, guildId, sub);
   if (group === 'type-groupe') return handleTypeGroupe(interaction, guildId, sub);
   if (group === 'option') return handleOption(interaction, guildId, sub);
+  if (group === 'presence') return handlePresence(interaction, guildId, sub);
   if (group === 'category') return handleCategory(interaction, guildId, sub);
   if (group === 'site-externe') return handleSiteExterne(interaction, guildId, sub);
 }
@@ -335,13 +348,19 @@ async function handleChannel(interaction: ChatInputCommandInteraction, guildId: 
     if (role === 'documentation') await initDocumentationMessage(interaction.client, guildId);
     if (role === 'avertissements') await avertissements.initPermanentMessage(interaction.client, guildId);
     if (role === 'planning') await planning.initPermanentMessage(interaction.client, guildId);
+    if (role === 'presences') await presences.initPermanentMessage(interaction.client, guildId);
+    if (role === 'absences') await activerAbsences(interaction.client, guildId);
     // Idem pour le préfixe du salon d'un labo actif pour le tier courant : sans
     // ça, il resterait sans préfixe jusqu'à la première déclaration. Un labo
     // en pleine production garde son 🔴 et son retour au vert programmé.
     if (role.startsWith('labo_') && configStore.get(guildId).ACTIVITY_TYPES[role]?.enabled) {
       await alertes.refreshLaboStatut(interaction.client, guildId, role);
     }
-    await interaction.reply({ content: `✅ Salon **${role}** → <#${salon.id}>`, flags: MessageFlags.Ephemeral });
+    const bot = interaction.guild?.members.me;
+    const salonComplet = interaction.guild?.channels.cache.get(salon.id);
+    const avertissement = role === 'absences' && bot && salonComplet && !salonComplet.permissionsFor(bot).has(PermissionFlagsBits.ManageMessages)
+      ? '\n⚠️ Donne-moi la permission « Gérer les messages » dans ce salon : sans elle, les phrases des membres restent affichées après l\'enregistrement de leur absence.' : '';
+    await interaction.reply({ content: `✅ Salon **${role}** → <#${salon.id}>${avertissement}`, flags: MessageFlags.Ephemeral });
     return;
   }
   if (sub === 'add-log-coffre' || sub === 'remove-log-coffre' || sub === 'add-log-coffre-admin' || sub === 'remove-log-coffre-admin') {
@@ -387,6 +406,49 @@ async function handleChannel(interaction: ChatInputCommandInteraction, guildId: 
   }
 }
 
+/** Panneau, puis point de départ de la lecture du salon : les messages antérieurs ne sont pas interprétés. */
+async function activerAbsences(client: Client, guildId: string): Promise<void> {
+  await absences.initPermanentMessage(client, guildId);
+  await absences.lireSalon(client, guildId);
+}
+
+const RAPPELS_MAX = 5;
+const RAPPEL_MAX_MIN = 48 * 60;
+
+/** « 6h, 2h, 1h30, 30min » → minutes, du plus tôt au plus tard ; « aucun » → `[]` ; `null` si illisible ou hors bornes. */
+export function parseRappels(raw: string): number[] | null {
+  const v = raw.trim().toLowerCase();
+  if (v === 'aucun') return [];
+  const minutes = v.split(/[,;]|\s+et\s+/).map(s => s.trim()).filter(Boolean).map(s => {
+    const h = /^(\d{1,2})\s*h(?:eures?)?\s*(?:([0-5]?\d)\s*(?:min(?:utes?)?)?)?$/.exec(s);
+    if (h) return Number(h[1]) * 60 + Number(h[2] ?? 0);
+    const m = /^(\d{1,4})\s*(?:min(?:utes?)?|mn)$/.exec(s);
+    return m ? Number(m[1]) : NaN;
+  });
+  const uniques = [...new Set(minutes)].sort((a, b) => b - a);
+  return uniques.length && uniques.length <= RAPPELS_MAX && uniques.every(n => n >= 5 && n <= RAPPEL_MAX_MIN) ? uniques : null;
+}
+
+/** `/config presence rappels|list`. */
+async function handlePresence(interaction: ChatInputCommandInteraction, guildId: string, sub: string): Promise<void> {
+  if (sub === 'rappels') {
+    const rappels = parseRappels(interaction.options.getString('horaires', true));
+    if (!rappels) {
+      await interaction.reply({ content: `❌ Horaires illisibles. Écris par exemple \`6h, 2h, 30min\` ou \`aucun\` (${RAPPELS_MAX} rappels au plus, entre 5 min et 48 h avant).`, flags: MessageFlags.Ephemeral });
+      return;
+    }
+    // Avant la nouvelle config : un passage du cron entre les deux enverrait sinon d'un coup un rappel dont l'heure est déjà passée.
+    await db.solderRappelsPasses(guildId);
+    await configStore.mutate(guildId, () => db.setSetting(guildId, configStore.PRESENCE_RAPPELS_KEY, JSON.stringify(rappels)));
+  }
+  const { PRESENCE_RAPPELS } = configStore.get(guildId);
+  const texte = PRESENCE_RAPPELS.length
+    ? `🔔 Rappels en message privé : ${PRESENCE_RAPPELS.map(presences.formatDelai).join(', ')} avant chaque présence.`
+    : '🔕 Aucun rappel automatique.';
+  await interaction.reply({ content: sub === 'rappels' ? `✅ ${texte}` : texte, flags: MessageFlags.Ephemeral });
+  if (sub === 'rappels') await presences.rafraichirOuvertes(interaction.client, guildId);
+}
+
 /** `/config role set|list`. */
 async function handleRole(interaction: ChatInputCommandInteraction, guildId: string, sub: string): Promise<void> {
   if (sub === 'set') {
@@ -402,6 +464,7 @@ async function handleRole(interaction: ChatInputCommandInteraction, guildId: str
       `**admin** : ${c.ADMIN_ROLE_ID ? `<@&${c.ADMIN_ROLE_ID}>` : '_non configuré (permissions Discord natives utilisées)_'}`,
       `**membre** : ${c.MEMBER_ROLE_ID ? `<@&${c.MEMBER_ROLE_ID}>` : '_non configuré — ⚠️ seuls les admins ont accès au back-office web_'}`,
       `**taxes** : ${c.TAXES_ROLE_ID ? `<@&${c.TAXES_ROLE_ID}>` : '_non configuré (admins uniquement)_'}`,
+      `**presences** : ${c.PRESENCES_ROLE_ID ? `<@&${c.PRESENCES_ROLE_ID}>` : '_non configuré (admins uniquement)_'}`,
     ];
     const embed = new EmbedBuilder().setTitle('⚙️ Rôles configurés').setDescription(lines.join('\n')).setColor(0x5865f2);
     await interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
@@ -798,6 +861,8 @@ const CHANNEL_NAME_BY_ROLE: Partial<Record<configStore.ChannelRole, string>> = {
   labo_roselite: 'labo-roselite',
   avertissements: '⚠️・avertissements',
   planning: '📅・planning',
+  presences: '📅・présence',
+  absences: '🚫・absence',
 };
 
 /**
@@ -833,7 +898,7 @@ export async function initDocumentationMessage(client: Client, guildId: string):
         '**Au programme du manuel complet :**\n' +
         "🏴 Types d'organisation\n" + '📦 Stock général\n' + '🎮 Activités & quotas\n' +
         '💉 Ventes de drogue\n' + '🔫 Armurerie\n' + '🛃 Taxes & rackets\n' +
-        '🚗 Garages & fourrière\n' + '🌿 Labos\n' + '⚠️ Avertissements\n' + '🕵️ Administration',
+        '🚗 Garages & fourrière\n' + '🌿 Labos\n' + '⚠️ Avertissements\n' + '📅 Présences & absences\n' + '🕵️ Administration',
       )
       .setFooter({ text: 'Mis à jour à chaque évolution du bot' })
       .setTimestamp();
@@ -986,6 +1051,8 @@ async function handleCategory(interaction: ChatInputCommandInteraction, guildId:
     if (!existing.quotas) await quotas.updatePermanentMessage(interaction.client, guildId);
     if (!existing.taxes) await taxes.initPermanentMessage(interaction.client, guildId);
     if (!existing.avertissements) await avertissements.initPermanentMessage(interaction.client, guildId);
+    if (!existing.presences) await presences.initPermanentMessage(interaction.client, guildId);
+    if (!existing.absences) await activerAbsences(interaction.client, guildId);
     if (documentationJusteCreee) await initDocumentationMessage(interaction.client, guildId);
     for (const [role] of toCreate) {
       if (role.startsWith('labo_')) await alertes.setLaboStatut(interaction.client, guildId, role, true);

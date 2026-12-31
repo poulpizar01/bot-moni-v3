@@ -44,6 +44,7 @@ export const CHANNEL_ROLES = [
   'admin', 'logs_garages', 'labo_heroine', 'labo_sporex',
   'labo_mexicana', 'labo_cannabis', 'labo_cocaine', 'labo_venia',
   'labo_branche_cannabis', 'labo_roselite', 'avertissements', 'planning',
+  'presences', 'absences',
 ] as const;
 
 export type ChannelRole = (typeof CHANNEL_ROLES)[number];
@@ -207,6 +208,10 @@ export interface BotConfig {
   MEMBER_ROLE_ID: string | null;
   /** Rôle donnant accès aux taxes du site externe (`/api/taxes`, `isTaxes` dans le token — voir `api/auth.requireTaxesAccess`), en plus des admins. */
   TAXES_ROLE_ID: string | null;
+  /** Rôle autorisé à lancer, modifier et relancer une présence, en plus des admins (voir `permissions.peutGererPresences`). */
+  PRESENCES_ROLE_ID: string | null;
+  /** Rappels en message privé avant une présence, en minutes, du plus tôt au plus tard — voir `/config presence rappels`. Vide = aucun. */
+  PRESENCE_RAPPELS: number[];
   /** $ par unité, par catégorie de quota — voir `/config salaire` et `computeSalaire` dans quotas.ts. Catégorie absente = aucune paie pour elle. */
   SALARY_RATES: Record<string, number>;
   /** $ par unité, par item vendu — remplace `SALARY_RATES.vente` pour cet item précis (voir `/config salaire ... item:`). Vide pour la grande majorité des guildes : ne JAMAIS relire `Transaction` en détail par item si cette map est vide (voir `quotas.getVenteByItemMap`). */
@@ -221,6 +226,20 @@ export interface BotConfig {
   TYPE_GROUPE: GroupTier;
   /** Options de `/config option` — voir {@link OPTIONS}. */
   OPTIONS: Record<OptionKey, boolean>;
+}
+
+export const PRESENCE_RAPPELS_KEY = 'presence_rappels';
+/** 6 h, 2 h et 30 min avant (décision explicite de l'utilisateur). */
+const PRESENCE_RAPPELS_DEFAUT = [360, 120, 30];
+
+/** `Setting` JSON → minutes. Absent ou illisible : les horaires par défaut ; `[]` : rappels coupés. */
+function lireRappels(raw: string | null): number[] {
+  if (raw == null) return PRESENCE_RAPPELS_DEFAUT;
+  try {
+    const v: unknown = JSON.parse(raw);
+    if (Array.isArray(v) && v.every(n => Number.isInteger(n) && n > 0)) return (v as number[]).sort((a, b) => b - a);
+  } catch { /* valeur illisible : horaires par défaut */ }
+  return PRESENCE_RAPPELS_DEFAUT;
 }
 
 /** Un cache `BotConfig` par guilde — jamais de config globale unique (voir docstring de fichier). */
@@ -341,6 +360,8 @@ export async function reload(guildId: string): Promise<BotConfig> {
     ADMIN_ROLE_ID: rolesByTarget.admin ?? null,
     MEMBER_ROLE_ID: rolesByTarget.membre ?? null,
     TAXES_ROLE_ID: rolesByTarget.taxes ?? null,
+    PRESENCES_ROLE_ID: rolesByTarget.presences ?? null,
+    PRESENCE_RAPPELS: lireRappels(await db.getSetting(guildId, PRESENCE_RAPPELS_KEY)),
     SALARY_RATES,
     ITEM_SALARY_RATES,
     VENTE_PALIERS,

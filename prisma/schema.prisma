@@ -529,3 +529,84 @@ model ArgentStockSnapshot {
   @@index([guildId, type, semaine])
   @@map("argent_stock_snapshots")
 }
+
+/// Présence lancée par un responsable (modules/presences.ts) : un message à
+/// boutons dans le salon `presences`. Ouverte tant que `clotureAt` et
+/// `annuleeAt` sont nuls ; close à l'heure dite, moment où chaque membre
+/// attendu sans réponse reçoit une ligne `sans_reponse` (la liste des membres
+/// attendus n'est plus reconstituable ensuite).
+model Presence {
+  guildId       String    @map("guild_id")
+  id            Int       @id @default(autoincrement())
+  date          DateTime
+  informations  String
+  auteurId      String    @map("auteur_id")
+  channelId     String    @map("channel_id")
+  messageId     String?   @map("message_id")
+  recurrenceId  Int?      @map("recurrence_id")
+  /// Les rappels dont l'heure est antérieure ou égale à cet instant sont réglés (envoyés, ou sans objet).
+  rappelsJusqua DateTime  @default(now()) @map("rappels_jusqua")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  annuleeAt     DateTime? @map("annulee_at")
+  clotureAt     DateTime? @map("cloture_at")
+
+  @@index([guildId, date])
+  @@map("presences")
+}
+
+/// Réponse d'un membre à une présence, une seule par personne. `statut` :
+/// `present`, `retard`, `absent`, ou `sans_reponse` (écrit à la clôture). Une
+/// absence déclarée n'est jamais recopiée ici : elle se superpose à la lecture,
+/// pour qu'une absence déclarée après coup corrige les présences closes.
+model PresenceReponse {
+  guildId    String   @map("guild_id")
+  presenceId Int      @map("presence_id")
+  userId     String   @map("user_id")
+  statut     String
+  /// Heure d'arrivée annoncée (statut `retard`).
+  arrivee    DateTime?
+  reponduAt  DateTime @default(now()) @map("repondu_at")
+
+  @@id([guildId, presenceId, userId])
+  @@index([guildId, userId])
+  @@map("presence_reponses")
+}
+
+/// Présence récurrente : publiée automatiquement les `jours` choisis (0=lundi
+/// .. 6=dimanche) à `publicationMin`, pour le jour même à `heureMin` (minutes
+/// après minuit, heure de Paris).
+model PresenceRecurrence {
+  guildId        String    @map("guild_id")
+  id             Int       @id @default(autoincrement())
+  jours          Int[]
+  heureMin       Int       @map("heure_min")
+  publicationMin Int       @map("publication_min")
+  informations   String
+  auteurId       String    @map("auteur_id")
+  actif          Boolean   @default(true)
+  /// Date de la dernière présence publiée par cette récurrence — évite d'en publier deux pour la même.
+  derniereDate   DateTime? @map("derniere_date")
+  createdAt      DateTime  @default(now()) @map("created_at")
+
+  @@index([guildId])
+  @@map("presence_recurrences")
+}
+
+/// Absence déclarée (modules/absences.ts), par formulaire ou par phrase.
+/// Intervalle [`debut`, `fin`[ : une journée entière finit à minuit le lendemain.
+model Absence {
+  guildId   String   @map("guild_id")
+  id        Int      @id @default(autoincrement())
+  userId    String   @map("user_id")
+  debut     DateTime
+  fin       DateTime
+  raison    String   @default("")
+  /// Déclarée alors qu'elle avait déjà commencé un jour antérieur, ou après une présence qu'elle couvre.
+  apresCoup Boolean  @default(false) @map("apres_coup")
+  auteurId  String   @map("auteur_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([guildId, fin])
+  @@index([guildId, userId])
+  @@map("absences")
+}

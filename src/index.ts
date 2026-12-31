@@ -12,6 +12,8 @@
  *   - alertes   : cooldowns, disponibilité de braquage, statut labo
  *   - ventes    : circuit de vente de drogue
  *   - garages   : fourrière véhicules
+ *   - presences : appels de présence, réponses et relances
+ *   - absences  : absences déclarées par formulaire ou par phrase
  *
  * **Multi-tenant** : un seul process sert plusieurs guildes Discord à la
  * fois (voir src/guild-registry.ts pour le registre, src/config-store.ts
@@ -42,6 +44,8 @@ import * as ventes from './modules/ventes';
 import * as garages from './modules/garages';
 import * as avertissements from './modules/avertissements';
 import * as planning from './modules/planning';
+import * as presences from './modules/presences';
+import * as absences from './modules/absences';
 import { startApiServer } from './api/server';
 import { assertAuthEnv } from './api/auth';
 
@@ -82,6 +86,7 @@ async function deployCommandsForGuild(guildId: string): Promise<void> {
     ...stocks.getCommands(),
     ...ventes.getCommands(),
     ...garages.getCommands(),
+    ...presences.getCommands(),
     ...configModule.getCommands(guildId),
   ].map(c => c.data.toJSON());
 
@@ -174,6 +179,9 @@ async function initGuild(guild: Guild): Promise<void> {
   await step(guildId, 'avertissements.initPermanentMessage', () => avertissements.initPermanentMessage(client, guildId));
   await step(guildId, 'avertissements.deleteExpiredPings', () => avertissements.deleteExpiredPings(client, guildId));
   await step(guildId, 'planning.initPermanentMessage', () => planning.initPermanentMessage(client, guildId));
+  await step(guildId, 'presences.initPermanentMessage', () => presences.initPermanentMessage(client, guildId));
+  await step(guildId, 'absences.initPermanentMessage', () => absences.initPermanentMessage(client, guildId));
+  await step(guildId, 'absences.lireSalon', () => absences.lireSalon(client, guildId));
   await step(guildId, 'alertes.initLaboTimers', () => alertes.initLaboTimers(client, guildId));
 }
 
@@ -291,6 +299,17 @@ function scheduleCrons(): void {
   // ── CRON : Suppression des pings d'avertissement de plus de 12h ──────────
   cron.schedule('*/10 * * * *', () => forEachActiveGuild(guildId => avertissements.deleteExpiredPings(client, guildId)));
 
+  // ── CRON : Présences récurrentes, clôtures et rappels, chaque minute ─────
+  // Pas `forEachActiveGuild` attendu guilde par guilde : l'envoi des messages
+  // privés d'une guilde retarderait les rappels des autres. Le module empêche
+  // lui-même deux passages simultanés sur une même guilde.
+  cron.schedule('* * * * *', () => forEachActiveGuild(async guildId => {
+    void presences.tick(client, guildId).catch(err => console.error(`[presences] tick(${guildId}) :`, (err as Error).message));
+  }));
+
+  // ── CRON : Confirmations d'absence expirées, panneau des absences ────────
+  cron.schedule('* * * * *', () => forEachActiveGuild(guildId => absences.tick(client, guildId)));
+
   // ── CRON : Vérif cooldowns expirés chaque minute ──────────────────────────
   cron.schedule('* * * * *', () => forEachActiveGuild(guildId => alertes.checkExpiredCooldowns(client, guildId)));
 
@@ -396,6 +415,7 @@ client.on('shardReady', () => {
     stocks.markForCatchUp(guildId);
     garages.markForCatchUp(guildId);
     void catchUpLogs(guildId);
+    void step(guildId, 'absences.lireSalon', () => absences.lireSalon(client, guildId));
   }
 });
 
@@ -442,6 +462,7 @@ function isProtectedMessage(guildId: string, message: Message): boolean {
   const protectedChannels = [
     c.stock_general, c.bilan, c.paie, c.historique_stock, c.log_ventes,
     c.logs_activites, c.ventes_drogue, c.alertes_braquages, c.alertes_actions, c.avertissements, c.planning,
+    c.presences, c.absences,
   ];
   return protectedChannels.includes(message.channelId)
     || quotas.isQuotaReminderMessage(message)
@@ -489,6 +510,11 @@ client.on('messageCreate', async (message) => {
       if (!message.components?.length) message.react('🗑️').catch(() => null);
     }
 
+    if (message.channelId === c.CHANNELS.absences && !message.author.bot && !shuttingDown) {
+      await absences.lireSalon(client, guildId);
+      return;
+    }
+
     const channelsBotAutorises = [...c.CHANNELS.logs_coffres, ...c.CHANNELS.logs_coffres_admin, c.CHANNELS.logs_garages].filter((id): id is string => !!id);
     if (!channelsBotAutorises.includes(message.channelId)) return;
     // Un message humain, même posté DANS logs_coffres/logs_garages, ne doit
@@ -517,7 +543,11 @@ client.on('messageCreate', async (message) => {
 // ─── INTERACTIONS ─────────────────────────────────────────────────────────────
 client.on('interactionCreate', async (interaction) => {
   try {
-    if (!interaction.guildId) return; // commandes/boutons/modals toujours guild-scopés — n'arrive normalement jamais
+    // Seuls les boutons de réponse à une présence existent aussi en message privé, sans guilde (voir modules/presences.ts).
+    if (!interaction.guildId) {
+      if (interaction.isButton() && presences.estReponse(interaction.customId)) await presences.handleButton(interaction);
+      return;
+    }
 
     if (interaction.isChatInputCommand()) {
       if (interaction.commandName === 'config') return await configModule.handleCommand(interaction);
@@ -533,6 +563,7 @@ client.on('interactionCreate', async (interaction) => {
       if (interaction.commandName === 'removeuser') return await ventes.handleRemoveUserCommand(interaction);
       if (interaction.commandName === 'listusers') return await ventes.handleListUsersCommand(interaction);
       if (interaction.commandName === 'fourrieres') return await garages.handleClassementCommand(interaction);
+      if (interaction.commandName === 'presence') return await presences.handleCommand(interaction);
       return;
     }
 
@@ -555,6 +586,8 @@ client.on('interactionCreate', async (interaction) => {
       if (cid.startsWith('vente_')) return await ventes.handleButton(interaction);
       if (cid.startsWith('avert_')) return await avertissements.handleButton(interaction);
       if (cid.startsWith('planning_') && !cid.startsWith('planning_select_')) return await planning.handleButton(interaction);
+      if (cid.startsWith('pres_')) return await presences.handleButton(interaction);
+      if (cid.startsWith('abs_')) return await absences.handleButton(interaction);
       return;
     }
 
@@ -567,6 +600,8 @@ client.on('interactionCreate', async (interaction) => {
       if (cid.startsWith('modal_vente_')) return await ventes.handleModal(interaction);
       if (cid.startsWith('modal_avert_')) return await avertissements.handleModal(interaction);
       if (cid.startsWith('modal_planning_')) return await planning.handleModal(interaction);
+      if (cid.startsWith('modal_pres_')) return await presences.handleModal(interaction);
+      if (cid.startsWith('modal_abs:')) return await absences.handleModal(interaction);
       return;
     }
 
@@ -578,6 +613,8 @@ client.on('interactionCreate', async (interaction) => {
       if (cid.startsWith('tax_select_')) return await taxes.handleSelect(interaction);
       if (cid.startsWith('avert_select_')) return await avertissements.handleStringSelect(interaction);
       if (cid.startsWith('planning_select_')) return await planning.handleStringSelect(interaction);
+      if (cid.startsWith('pres_select_')) return await presences.handleStringSelect(interaction);
+      if (cid.startsWith('abs_select_')) return await absences.handleStringSelect(interaction);
       return;
     }
 
@@ -585,6 +622,7 @@ client.on('interactionCreate', async (interaction) => {
       const cid = interaction.customId;
       if (cid.startsWith('act_select_')) return await quotas.handleSelect(interaction);
       if (cid.startsWith('avert_select_')) return await avertissements.handleUserSelect(interaction);
+      if (cid.startsWith('abs_select_')) return await absences.handleUserSelect(interaction);
       return;
     }
   } catch (err) {

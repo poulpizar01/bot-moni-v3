@@ -2064,3 +2064,247 @@ export async function getAvertisUserIds(guildId: string): Promise<string[]> {
   const rows = await prisma.avertissement.findMany({ where: { guildId }, distinct: ['userId'], select: { userId: true } });
   return rows.map(r => r.userId);
 }
+
+// ─── PRÉSENCES ────────────────────────────────────────────────────────────────
+
+export type StatutReponse = 'present' | 'retard' | 'absent' | 'sans_reponse';
+
+export interface PresenceRow {
+  id: number; date: number; informations: string; auteurId: string;
+  channelId: string; messageId: string | null; recurrenceId: number | null;
+  rappelsJusqua: number; createdAt: number; annulee: boolean; close: boolean;
+}
+export interface PresenceReponseRow { userId: string; statut: StatutReponse; arrivee: number | null }
+
+type PresenceDb = Prisma.PresenceGetPayload<Record<string, never>>;
+const mapPresence = (r: PresenceDb): PresenceRow => ({
+  id: r.id, date: toMs(r.date), informations: r.informations, auteurId: r.auteurId,
+  channelId: r.channelId, messageId: r.messageId, recurrenceId: r.recurrenceId,
+  rappelsJusqua: toMs(r.rappelsJusqua), createdAt: toMs(r.createdAt), annulee: !!r.annuleeAt, close: !!r.clotureAt,
+});
+const PRESENCE_OUVERTE = { annuleeAt: null, clotureAt: null };
+
+export async function creerPresence(guildId: string, data: {
+  date: number; informations: string; auteurId: string; channelId: string; recurrenceId?: number;
+}): Promise<PresenceRow> {
+  const now = new Date();
+  return mapPresence(await prisma.presence.create({
+    data: { guildId, ...data, date: new Date(data.date), createdAt: now, rappelsJusqua: now },
+  }));
+}
+
+export async function setPresenceMessage(guildId: string, id: number, messageId: string): Promise<void> {
+  await prisma.presence.updateMany({ where: { id, guildId }, data: { messageId } });
+}
+
+export async function getPresence(guildId: string, id: number): Promise<PresenceRow | null> {
+  const row = await prisma.presence.findFirst({ where: { id, guildId } });
+  return row ? mapPresence(row) : null;
+}
+
+/** Présences ni closes ni annulées, de la plus proche à la plus lointaine. */
+export async function getPresencesOuvertes(guildId: string): Promise<PresenceRow[]> {
+  const rows = await prisma.presence.findMany({ where: { guildId, ...PRESENCE_OUVERTE }, orderBy: { date: 'asc' } });
+  return rows.map(mapPresence);
+}
+
+/** Présences non annulées dont la date tombe dans [`debut`, `fin`[. */
+export async function getPresencesEntre(guildId: string, debut: number, fin: number): Promise<PresenceRow[]> {
+  const rows = await prisma.presence.findMany({
+    where: { guildId, annuleeAt: null, date: { gte: new Date(debut), lt: new Date(fin) } }, orderBy: { date: 'asc' },
+  });
+  return rows.map(mapPresence);
+}
+
+export async function getPresenceReponses(guildId: string, presenceId: number): Promise<PresenceReponseRow[]> {
+  const rows = await prisma.presenceReponse.findMany({ where: { guildId, presenceId }, orderBy: { reponduAt: 'asc' } });
+  return rows.map(r => ({ userId: r.userId, statut: r.statut as StatutReponse, arrivee: r.arrivee ? toMs(r.arrivee) : null }));
+}
+
+/** Réponses, report et clôture d'une même présence passent un par un. */
+const presenceLock = (tx: Prisma.TransactionClient, guildId: string, id: number) => lockKey(tx, `presence:${guildId}:${id}`);
+
+/** Enregistre (ou remplace) la réponse d'un membre. `false` si la présence n'est plus ouverte ou que son heure est passée. */
+export async function repondrePresence(guildId: string, presenceId: number, userId: string, statut: StatutReponse, arrivee: number | null = null): Promise<boolean> {
+  return prisma.$transaction(async tx => {
+    await presenceLock(tx, guildId, presenceId);
+    const ouverte = await tx.presence.findFirst({ where: { id: presenceId, guildId, ...PRESENCE_OUVERTE, date: { gt: new Date() } }, select: { id: true } });
+    if (!ouverte) return false;
+    const data = { statut, arrivee: arrivee == null ? null : new Date(arrivee) };
+    // `reponduAt` d'origine conservé : changer d'avis ne fait pas perdre sa place dans la liste.
+    await tx.presenceReponse.upsert({
+      where: { guildId_presenceId_userId: { guildId, presenceId, userId } },
+      create: { guildId, presenceId, userId, ...data }, update: data,
+    });
+    return true;
+  });
+}
+
+/** Clôt une présence dont l'heure est passée, en inscrivant `attendus` sans réponse. `false` si elle a entre-temps été reportée, annulée ou déjà close. */
+export async function cloturerPresence(guildId: string, id: number, attendus: string[]): Promise<boolean> {
+  return prisma.$transaction(async tx => {
+    await presenceLock(tx, guildId, id);
+    const now = new Date();
+    const { count } = await tx.presence.updateMany({ where: { id, guildId, ...PRESENCE_OUVERTE, date: { lte: now } }, data: { clotureAt: now } });
+    if (!count) return false;
+    await tx.presenceReponse.createMany({
+      data: attendus.map(userId => ({ guildId, presenceId: id, userId, statut: 'sans_reponse' })), skipDuplicates: true,
+    });
+    return true;
+  });
+}
+
+/** Modifie une présence encore ouverte. Un changement d'horaire remet les rappels à zéro : seuls ceux à venir partiront. */
+export async function modifierPresence(guildId: string, id: number, data: { date: number; informations: string }): Promise<boolean> {
+  return prisma.$transaction(async tx => {
+    await presenceLock(tx, guildId, id);
+    const { count } = await tx.presence.updateMany({
+      where: { id, guildId, ...PRESENCE_OUVERTE },
+      data: { date: new Date(data.date), informations: data.informations, rappelsJusqua: new Date() },
+    });
+    return count > 0;
+  });
+}
+
+export async function annulerPresence(guildId: string, id: number): Promise<boolean> {
+  const { count } = await prisma.presence.updateMany({ where: { id, guildId, ...PRESENCE_OUVERTE }, data: { annuleeAt: new Date() } });
+  return count > 0;
+}
+
+/**
+ * Réserve l'envoi des rappels dus jusqu'à `jusqua`, AVANT de les envoyer : un
+ * arrêt en plein envoi en perd au pire quelques-uns, sans jamais relancer deux
+ * fois les mêmes personnes. `false` si un autre passage (ou un report) l'a devancé.
+ */
+export async function reserverRappel(guildId: string, id: number, ancien: number, jusqua: number): Promise<boolean> {
+  const { count } = await prisma.presence.updateMany({
+    where: { id, guildId, ...PRESENCE_OUVERTE, rappelsJusqua: new Date(ancien) }, data: { rappelsJusqua: new Date(jusqua) },
+  });
+  return count > 0;
+}
+
+/** Nouveaux horaires de rappel : ceux déjà passés pour une présence ouverte ne partent pas d'un coup. */
+export async function solderRappelsPasses(guildId: string): Promise<void> {
+  await prisma.presence.updateMany({ where: { guildId, ...PRESENCE_OUVERTE }, data: { rappelsJusqua: new Date() } });
+}
+
+export interface PresenceRecurrenceRow {
+  id: number; jours: number[]; heureMin: number; publicationMin: number; informations: string;
+  auteurId: string; actif: boolean; derniereDate: number | null;
+}
+export type PresenceRecurrenceData = Pick<PresenceRecurrenceRow, 'jours' | 'heureMin' | 'publicationMin' | 'informations'>;
+
+export async function getPresenceRecurrences(guildId: string): Promise<PresenceRecurrenceRow[]> {
+  const rows = await prisma.presenceRecurrence.findMany({ where: { guildId }, orderBy: { id: 'asc' } });
+  return rows.map(r => ({
+    id: r.id, jours: r.jours, heureMin: r.heureMin, publicationMin: r.publicationMin, informations: r.informations,
+    auteurId: r.auteurId, actif: r.actif, derniereDate: r.derniereDate ? toMs(r.derniereDate) : null,
+  }));
+}
+
+export async function creerPresenceRecurrence(guildId: string, data: PresenceRecurrenceData & { auteurId: string }): Promise<void> {
+  await prisma.presenceRecurrence.create({ data: { guildId, ...data } });
+}
+
+export async function modifierPresenceRecurrence(guildId: string, id: number, data: Partial<PresenceRecurrenceData & { actif: boolean }>): Promise<boolean> {
+  const { count } = await prisma.presenceRecurrence.updateMany({ where: { id, guildId }, data });
+  return count > 0;
+}
+
+export async function supprimerPresenceRecurrence(guildId: string, id: number): Promise<boolean> {
+  const { count } = await prisma.presenceRecurrence.deleteMany({ where: { id, guildId } });
+  return count > 0;
+}
+
+/** Réserve la publication de l'occurrence `date` ; `false` si elle l'est déjà ou que la récurrence vient d'être suspendue. */
+export async function reserverRecurrence(guildId: string, id: number, date: number): Promise<boolean> {
+  const { count } = await prisma.presenceRecurrence.updateMany({
+    where: { id, guildId, actif: true, OR: [{ derniereDate: null }, { derniereDate: { lt: new Date(date) } }] },
+    data: { derniereDate: new Date(date) },
+  });
+  return count > 0;
+}
+
+/** Publication échouée : l'occurrence redevient à publier. */
+export async function libererRecurrence(guildId: string, id: number, date: number, ancienne: number | null): Promise<void> {
+  await prisma.presenceRecurrence.updateMany({
+    where: { id, guildId, derniereDate: new Date(date) }, data: { derniereDate: ancienne == null ? null : new Date(ancienne) },
+  });
+}
+
+// ─── ABSENCES ─────────────────────────────────────────────────────────────────
+
+export interface AbsenceRow { id: number; userId: string; debut: number; fin: number; raison: string; apresCoup: boolean; auteurId: string }
+export type AbsenceData = Omit<AbsenceRow, 'id'>;
+
+const mapAbsence = (r: Prisma.AbsenceGetPayload<Record<string, never>>): AbsenceRow => ({
+  id: r.id, userId: r.userId, debut: toMs(r.debut), fin: toMs(r.fin), raison: r.raison, apresCoup: r.apresCoup, auteurId: r.auteurId,
+});
+
+/** Le dernier geste compte : déclarer une absence retire les réponses déjà données aux présences encore ouvertes qu'elle couvre. La personne peut ensuite recliquer sur Présent. */
+async function retirerReponsesOuvertes(tx: Prisma.TransactionClient, guildId: string, userId: string, debut: Date, fin: Date): Promise<void> {
+  const ouvertes = await tx.presence.findMany({ where: { guildId, ...PRESENCE_OUVERTE, date: { gte: debut, lt: fin } }, select: { id: true } });
+  if (ouvertes.length) await tx.presenceReponse.deleteMany({ where: { guildId, userId, presenceId: { in: ouvertes.map(p => p.id) } } });
+}
+
+/**
+ * Enregistre des absences — et, pour un message du salon, avance son curseur
+ * dans la même transaction : un arrêt au milieu ne peut ni perdre ni doubler
+ * l'absence. Une période déjà déclarée à l'identique par la même personne
+ * n'est pas dupliquée : sa ligne existante est renvoyée.
+ */
+export async function ajouterAbsences(guildId: string, absences: AbsenceData[], curseur?: { key: string; value: string }): Promise<AbsenceRow[]> {
+  return prisma.$transaction(async tx => {
+    const out: AbsenceRow[] = [];
+    for (const a of absences) {
+      await lockKey(tx, `absence:${guildId}:${a.userId}`);
+      const periode = { debut: new Date(a.debut), fin: new Date(a.fin) };
+      const existante = await tx.absence.findFirst({ where: { guildId, userId: a.userId, ...periode } });
+      await retirerReponsesOuvertes(tx, guildId, a.userId, periode.debut, periode.fin);
+      out.push(mapAbsence(existante ?? await tx.absence.create({ data: { guildId, ...a, ...periode } })));
+    }
+    if (curseur) {
+      await tx.setting.upsert({
+        where: { guildId_key: { guildId, key: curseur.key } },
+        create: { guildId, ...curseur }, update: { value: curseur.value },
+      });
+    }
+    return out;
+  });
+}
+
+export async function getAbsence(guildId: string, id: number): Promise<AbsenceRow | null> {
+  const row = await prisma.absence.findFirst({ where: { id, guildId } });
+  return row ? mapAbsence(row) : null;
+}
+
+/** Absences finissant après `depuis`, par date de début — d'une seule personne si `userId` est fourni. */
+export async function getAbsencesDepuis(guildId: string, depuis: number, userId?: string): Promise<AbsenceRow[]> {
+  const rows = await prisma.absence.findMany({ where: { guildId, userId, fin: { gt: new Date(depuis) } }, orderBy: [{ debut: 'asc' }, { id: 'asc' }] });
+  return rows.map(mapAbsence);
+}
+
+/** Personnes absentes à cet instant. */
+export async function getAbsentsA(guildId: string, instant: number): Promise<Set<string>> {
+  const at = new Date(instant);
+  const rows = await prisma.absence.findMany({ where: { guildId, debut: { lte: at }, fin: { gt: at } }, select: { userId: true } });
+  return new Set(rows.map(r => r.userId));
+}
+
+export async function modifierAbsence(guildId: string, id: number, data: Pick<AbsenceRow, 'debut' | 'fin' | 'raison' | 'apresCoup'>): Promise<boolean> {
+  return prisma.$transaction(async tx => {
+    const avant = await tx.absence.findFirst({ where: { id, guildId } });
+    if (!avant) return false;
+    const debut = new Date(data.debut);
+    const fin = new Date(data.fin);
+    const { count } = await tx.absence.updateMany({ where: { id, guildId }, data: { ...data, debut, fin } });
+    // Corriger la seule raison ne doit pas effacer un « Présent » donné depuis.
+    if (count && (toMs(avant.debut) !== data.debut || toMs(avant.fin) !== data.fin)) await retirerReponsesOuvertes(tx, guildId, avant.userId, debut, fin);
+    return count > 0;
+  });
+}
+
+export async function supprimerAbsence(guildId: string, id: number): Promise<boolean> {
+  const { count } = await prisma.absence.deleteMany({ where: { id, guildId } });
+  return count > 0;
+}

@@ -39,7 +39,7 @@ Contrairement à un bot figé pour un serveur précis, **toute la structure mét
 3. Onglet **General Information** : copier l'**Application ID**, ce sera `CLIENT_ID` dans `.env`.
 4. Onglet **OAuth2 → URL Generator** :
    - Scopes : cocher `bot` et `applications.commands` (indispensable pour que les commandes `/` apparaissent).
-   - Bot Permissions : `Send Messages`, `Embed Links`, `Read Message History`, `View Channels`, `Manage Channels` (renommage des salons "labo" 🔴/🟢).
+   - Bot Permissions : `Send Messages`, `Embed Links`, `Read Message History`, `View Channels`, `Manage Channels` (renommage des salons "labo" 🔴/🟢), `Manage Messages` (salon des absences : retirer la phrase d'un membre une fois son absence enregistrée), `Mention Everyone` (mention du rôle membre au lancement d'une présence).
    - Copier l'URL générée en bas de page — c'est cette même URL qu'on réutilise pour inviter le bot sur chaque serveur (voir "Plusieurs guildes" plus bas), pas besoin d'en régénérer une par organisation.
 
 À la fin de cette étape, on a les deux valeurs `TOKEN`, `CLIENT_ID` nécessaires à `.env`. Chaque serveur qui invite le bot s'enregistre lui-même (voir "Plusieurs guildes").
@@ -292,7 +292,7 @@ Les salons auto-créés (voir `/config category` ci-dessous) sont préfixés d'u
 L'ordre d'affichage des salons auto-créés (dans la liste Discord) est réappliqué après toute création/déplacement, selon un ordre fixe dans le code (`documentation`, puis les panneaux d'activité, puis les salons de labo, puis stock/paie/bilan, puis les logs/alertes en dernier).
 
 ### `/config role`
-Associe un rôle Discord à un usage (`admin` : commandes sensibles ; `membre` : accès aux données via le site externe ; `taxes` : accès aux taxes sur le site externe — voir la section API REST).
+Associe un rôle Discord à un usage (`admin` : commandes sensibles ; `membre` : accès aux données via le site externe ; `taxes` : accès aux taxes sur le site externe — voir la section API REST ; `presences` : lancer, modifier et relancer les présences, sans donner les droits admin).
 - `/config role set <cible> <@rôle>` / `list`
 
 ### `/config item`
@@ -361,6 +361,10 @@ Points de classement (entiers, pas des $) par catégorie de quota — **totaleme
 
 Contrairement à la paie par item, le calcul des points par activité **ne coûte jamais de requête supplémentaire** : le cache de stats déjà chargé pour "Mon Quota"/le panneau détaille déjà chaque activité individuellement, la catégorie "actions" n'étant qu'un regroupement de clés déjà disponibles.
 
+### `/config presence` — rappels des présences
+- `/config presence rappels <horaires>` : délais des rappels en message privé avant chaque présence, par exemple `6h, 2h, 30min` (valeur par défaut), ou `aucun`. Cinq au plus, entre 5 min et 48 h avant. Effet immédiat, y compris sur les présences déjà lancées.
+- `/config presence list`
+
 ### `/config site-externe` — site web autorisé à utiliser l'API REST
 Uniquement pertinent si l'API REST est activée (`API_PORT`, voir "Interopérabilité" plus haut). Chaque serveur Discord (guilde) configure le sien indépendamment.
 - `/config site-externe set <url>` — autorise ce site (ex. `https://mon-site.exemple.com`) ; l'origine CORS acceptée est dérivée automatiquement de cette URL. `https://` obligatoire (le token de connexion est transmis dans l'URL), sauf `http://localhost` pour le développement ; l'URL ne doit pas contenir de `#`.
@@ -391,6 +395,12 @@ Panneau permanent (salon `avertissements`) : les admins déclarent un avertissem
 
 ### `src/modules/planning.ts` — Planning RP par jour/semaine
 Panneau permanent (salon `planning`) : les admins y déclarent des objectifs RP datés par semaine (frontière dimanche 19h, comme les quotas/paie), ciblant un jour précis (horaire optionnel) ou toute la semaine (jamais d'horaire dans ce cas). Navigation ◀/▶ sur le panneau pour préparer le planning d'une semaine future sans attendre qu'elle commence ; toute action Ajouter/Modifier/Supprimer porte sur la semaine actuellement affichée. Le jour est toujours choisi via un menu déroulant (jamais en texte libre) pour éviter toute faute de frappe. Éditer un créneau qui a déjà un ou plusieurs objectifs se fait par sélection explicite (modal préremplie avec les valeurs existantes) plutôt que par un matching silencieux sur le texte de l'horaire. Exposé en lecture seule via `/api/planning?week=` (voir Interopérabilité), y compris pour une semaine future.
+
+### `src/modules/presences.ts` — Présences
+Salon `presences`. Un responsable (rôle `presences` ou admin) lance une présence avec le bouton **Nouvelle présence** ou `/presence nouvelle` : jour, heure, informations. Le rôle membre est mentionné et chacun répond **Présent**, **En retard** (avec heure d'arrivée) ou **Absent**, réponse modifiable jusqu'à l'heure dite. Ceux qui n'ont pas répondu reçoivent un message privé 6 h, 2 h et 30 min avant (réglable par `/config presence rappels`), dans lequel ils peuvent répondre directement ; un membre qui bloque les messages privés est mentionné dans le salon à la place. Le bouton **Mentionner les sans réponse** les relance à la demande. Présences récurrentes (jours de la semaine, heure, heure de publication, pause) via le panneau ou `/presence recurrentes`. Le rôle membre (`/config role set membre`) est indispensable : il définit qui doit répondre.
+
+### `src/modules/absences.ts` — Absences
+Salon `absences`. Un membre signale une absence avec le formulaire, ou l'écrit simplement dans le salon (« absent de vendredi 20h à dimanche »). Une phrase comprise est enregistrée, puis remplacée par une confirmation (Corriger / Annuler) qui s'efface après 10 min ; si les dates ne sont pas comprises, rien n'est enregistré et le formulaire est proposé. Aucune validation n'est demandée. Une absence peut être déclarée jusqu'à 14 jours après coup : elle est signalée comme telle et corrige les présences passées. **Mes absences** permet de modifier ou supprimer les siennes ; un admin gère celles de tout le monde. Un membre absent n'est ni mentionné ni relancé pour les présences concernées.
 
 ### `src/modules/armurerie.ts` — Armurerie & munitions
 Inventaire d'armes individuelles (nom, référence unique, statut `en_stock`/`pretee`/`perdue`). Types d'armes fixes dans le code (constante `ARME_TYPES` en tête de fichier — pas de `/config` dédié, cette liste ne bouge jamais une fois posée), regroupés en 4 catégories (armes de poing, fusils à pompe, armes automatiques, armes lourdes) avec plus de 25 modèles : l'ajout d'une arme passe donc par un modal de recherche avant le select (limite Discord de 25 options). Une référence déjà enregistrée comme perdue est remise en stock par « Ajouter » (arme retrouvée) ; une référence en stock ou prêtée est refusée, avec son état actuel. Munitions de pistolet : ligne de stock + deux déclarations indicatives (Fabrication / Vente) avec compteur hebdomadaire — Fabrication a un plafond fixe (5000) dans le code, Vente n'a volontairement aucun plafond (juste le total suivi). Munitions de SMG : juste le stock brut, sans quota de fabrication ni compteur de vente.
@@ -423,7 +433,7 @@ PostgreSQL via [Prisma](https://www.prisma.io/) (`prisma/schema.prisma`, migrati
 **Multi-tenant** : toutes les tables métier ci-dessous ont une colonne `guild_id` qui fait partie de leur clé primaire/unique — chaque ligne appartient à un seul serveur Discord, jamais partagée entre deux. La table `guilds` (voir `src/guild-registry.ts`) est à part : c'est le registre des serveurs connus (actif/inactif, site externe autorisé), pas une table de config métier.
 
 Tables de configuration (pilotées par `/config`) : `channels` (rôle fonctionnel → salon(s)), `discord_roles` (admin/membre → rôle Discord), `items` (nom, groupe, `vente`/`visibleStock`/`laboLie`), `quota_targets`, `salary_rates`. Le type d'organisation (`/config type-groupe`) est stocké comme un `Setting` scalaire (clé `type_groupe`). Le registre des activités déclarables et les barèmes par tier (braquage, labos) n'ont pas de table — ce sont des constantes fixes dans `src/config-store.ts` (voir plus haut).
-Tables métier (génériques) : `coffre_stocks` (détail par coffre — seule table de stock courant, le total global se recalcule à la lecture, voir section Interopérabilité), `stock_history`, `transactions`, `stats` (compteurs de la semaine en cours, reconstruits depuis `transactions` au reset), `cooldowns`, `braquages`, `taxes`, `armurerie`, `user_mapping`, `pending_sales`, `vehicules`, `fourrieres`, `munitions_ventes`, `argent_stock_snapshots` (stock d'argent à chaque frontière hebdomadaire). L'ancienne table `argent_semaines` est conservée pour ne pas supprimer son historique, mais n'est plus alimentée ni lue.
+Tables métier (génériques) : `coffre_stocks` (détail par coffre — seule table de stock courant, le total global se recalcule à la lecture, voir section Interopérabilité), `stock_history`, `transactions`, `stats` (compteurs de la semaine en cours, reconstruits depuis `transactions` au reset), `cooldowns`, `braquages`, `taxes`, `armurerie`, `user_mapping`, `pending_sales`, `vehicules`, `fourrieres`, `munitions_ventes`, `argent_stock_snapshots` (stock d'argent à chaque frontière hebdomadaire), `presences`, `presence_reponses`, `presence_recurrences`, `absences`. L'ancienne table `argent_semaines` est conservée pour ne pas supprimer son historique, mais n'est plus alimentée ni lue.
 
 ---
 
@@ -438,6 +448,8 @@ bot-moni-v3/
 │   ├── db.ts                   # Couche d'accès Prisma/PostgreSQL (chaque fonction prend un guildId)
 │   ├── permissions.ts          # Vérification admin partagée
 │   ├── interaction-helpers.ts  # Helpers de réponse partagés (réaction 🗑️, auto-suppression)
+│   ├── absence-parser.ts       # Lecture d'une absence écrite en français (dates, heures, fautes courantes)
+│   ├── delayed-delete.ts       # Suppression différée de messages, échéances en base
 │   ├── default-items.ts        # Préremplissage d'items connus (voir CLAUDE.md)
 │   ├── modules/
 │   │   ├── config.ts       # Commande /config (toute la configuration)
@@ -449,6 +461,8 @@ bot-moni-v3/
 │   │   ├── armurerie.ts
 │   │   ├── avertissements.ts
 │   │   ├── planning.ts
+│   │   ├── presences.ts
+│   │   ├── absences.ts
 │   │   └── ventes.ts
 │   └── api/                    # API REST (voir "Interopérabilité")
 │       ├── server.ts
@@ -459,6 +473,7 @@ bot-moni-v3/
 │   ├── schema.prisma
 │   └── migrations/
 ├── scripts/
+│   ├── check-absences.ts                # Non-régression de la lecture des absences écrites en phrase
 │   └── check-description-lengths.ts     # Vérifie la limite Discord de 100 caractères (descriptions de commande/option, libellés de choix)
 ├── docs/
 │   └── audits.md                         # Prompts d'audit par angle (fiabilité, sécurité, multi-tenant, données, pièges)

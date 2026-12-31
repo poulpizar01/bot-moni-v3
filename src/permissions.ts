@@ -25,10 +25,27 @@ export function isAdmin(guildId: string, member: GuildMember | APIInteractionGui
   if (!member) return false;
   const hasAdminPerm = 'permissions' in member && typeof member.permissions !== 'string' &&
     member.permissions.has(PermissionFlagsBits.Administrator);
-  const roleId = configStore.get(guildId).ADMIN_ROLE_ID;
-  const hasAdminRole = !!roleId && 'roles' in member &&
+  return !!hasAdminPerm || aLeRole(member, configStore.get(guildId).ADMIN_ROLE_ID);
+}
+
+/** Vrai si `member` porte ce rôle (`false` si le rôle n'est pas configuré). */
+function aLeRole(member: GuildMember | APIInteractionGuildMember, roleId: string | null): boolean {
+  return !!roleId && 'roles' in member &&
     (('cache' in member.roles && member.roles.cache.has(roleId)) || (Array.isArray(member.roles) && member.roles.includes(roleId)));
-  return !!hasAdminPerm || hasAdminRole;
+}
+
+/** Vrai si `member` porte le rôle membre — `false` pour tous tant qu'il n'est pas configuré. */
+export function estMembre(guildId: string, member: GuildMember | APIInteractionGuildMember | null): boolean {
+  return !!member && aLeRole(member, configStore.get(guildId).MEMBER_ROLE_ID);
+}
+
+/**
+ * Vrai si `member` peut lancer, modifier et relancer une présence : porteur du
+ * rôle de `/config role set presences`, ou admin. Un rôle à part, parce que
+ * le rôle admin ouvre aussi les corrections de stock, de ventes et de quotas.
+ */
+export function peutGererPresences(guildId: string, member: GuildMember | APIInteractionGuildMember | null): boolean {
+  return !!member && (aLeRole(member, configStore.get(guildId).PRESENCES_ROLE_ID) || isAdmin(guildId, member));
 }
 
 /**

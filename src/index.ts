@@ -32,6 +32,7 @@ import * as configStore from './config-store';
 import * as guildRegistry from './guild-registry';
 import * as db from './db';
 import { runExclusive, drain } from './guild-queue';
+import { programmerRedescente } from './permanent-message';
 import { seedDefaultItems } from './default-items';
 import { nextWeekStartAfter } from './paris-time';
 import * as configModule from './modules/config';
@@ -512,6 +513,8 @@ client.on('messageCreate', async (message) => {
       if (!message.components?.length) message.react('🗑️').catch(() => null);
     }
 
+    if (message.channelId === c.CHANNELS.presences) programmerRedescente(message.channelId, () => presences.initPermanentMessage(client, guildId));
+    if (message.channelId === c.CHANNELS.absences) programmerRedescente(message.channelId, () => absences.initPermanentMessage(client, guildId));
     if (message.channelId === c.CHANNELS.absences && !message.author.bot && !shuttingDown) {
       await absences.lireSalon(client, guildId);
       return;

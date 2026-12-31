@@ -61,7 +61,7 @@ const decrire = (a: db.AbsenceRow): string =>
 const publies = new Map<string, string>();
 
 export async function initPermanentMessage(client: Client, guildId: string, seulementSiChange = false): Promise<void> {
-  const channelId = configStore.get(guildId).CHANNELS.absences;
+  const channelId = configStore.has(guildId) ? configStore.get(guildId).CHANNELS.absences : null;
   if (!channelId) return;
   try {
     const channel = await client.channels.fetch(channelId).catch(() => null);
@@ -87,7 +87,7 @@ export async function initPermanentMessage(client: Client, guildId: string, seul
     const empreinte = async () => `${channelId}${JSON.stringify((await construire()).embeds[0].toJSON())}`;
     const avant = await empreinte();
     if (seulementSiChange && publies.get(guildId) === avant) return;
-    await upsertPanel(channel, guildId, PANEL_SETTING_KEY, PANEL_TITLE, construire);
+    await upsertPanel(channel, guildId, PANEL_SETTING_KEY, PANEL_TITLE, construire, { enBas: true });
     publies.set(guildId, avant);
   } catch (err) {
     console.error(`[absences] initPermanentMessage(${guildId}):`, (err as Error).message);

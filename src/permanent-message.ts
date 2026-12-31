@@ -41,9 +41,14 @@ export async function findRecentByTitle(channel: SendableChannels, title: string
  * `title` (titre de son premier embed), ou le crée s'il n'existe plus.
  * `build` est appelé au moment de l'écriture, pas à la mise en file : le
  * contenu publié reflète l'état le plus récent.
+ *
+ * `enBas` : si d'autres messages ont été postés depuis, le panneau est supprimé
+ * puis reposté en dernier. Supprimé D'ABORD : un arrêt entre les deux le fait
+ * recréer au passage suivant, alors que l'ordre inverse laisserait deux panneaux.
  */
 export function upsertPanel(
   channel: SendableChannels, guildId: string, settingKey: string, title: string, build: () => Promise<BaseMessageOptions>,
+  { enBas = false }: { enBas?: boolean } = {},
 ): Promise<void> {
   return panels.run(`${guildId}:${settingKey}`, async () => {
     const payload = await build();
@@ -56,12 +61,28 @@ export function upsertPanel(
     }
 
     if (message) {
-      await message.edit(payload);
-      return;
+      const dernier = enBas ? (await channel.messages.fetch({ limit: 1 })).first() : null;
+      if (!dernier || dernier.id === message.id) {
+        await message.edit(payload);
+        return;
+      }
+      await channel.messages.delete(message.id);
     }
     const created = await channel.send(payload);
     await db.setSetting(guildId, settingKey, created.id);
   });
+}
+
+const DELAI_REDESCENTE_MS = 5_000;
+const redescentes = new Map<string, NodeJS.Timeout>();
+
+/** Un message vient d'arriver sous un panneau `enBas` : `rafraichir` est appelé une fois le salon redevenu calme, pas à chaque message d'une conversation. */
+export function programmerRedescente(channelId: string, rafraichir: () => Promise<void>): void {
+  clearTimeout(redescentes.get(channelId));
+  redescentes.set(channelId, setTimeout(() => {
+    redescentes.delete(channelId);
+    void rafraichir().catch(err => console.error(`[permanent-message] redescente (${channelId}) :`, (err as Error).message));
+  }, DELAI_REDESCENTE_MS));
 }
 
 /**

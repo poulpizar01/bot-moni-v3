@@ -304,7 +304,7 @@ const decrireRecurrence = (r: db.PresenceRecurrenceRow): string =>
   `${[...r.jours].sort().map(j => JOURS[j]).join(', ')} à ${formatMinutes(r.heureMin)} (publiée à ${formatMinutes(r.publicationMin)})`;
 
 export async function initPermanentMessage(client: Client, guildId: string): Promise<void> {
-  const channelId = configStore.get(guildId).CHANNELS.presences;
+  const channelId = configStore.has(guildId) ? configStore.get(guildId).CHANNELS.presences : null;
   if (!channelId) return;
   try {
     const channel = await salon(client, channelId);
@@ -316,7 +316,7 @@ export async function initPermanentMessage(client: Client, guildId: string): Pro
         .addFields({ name: 'À venir', value: lister(ouvertes.map(p => (p.messageId ? `[${formatDate(p.date)}](${lienDe(guildId, p)})` : formatDate(p.date))), '\n') });
       if (recurrences.length) embed.addFields({ name: 'Récurrentes', value: lister(recurrences.map(r => `${r.actif ? '🔁' : '⏸️'} ${decrireRecurrence(r)}`), '\n') });
       return { embeds: [embed], components: [boutonsResponsable()] };
-    });
+    }, { enBas: true });
   } catch (err) {
     console.error(`[presences] initPermanentMessage(${guildId}):`, (err as Error).message);
   }
